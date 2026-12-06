@@ -2,7 +2,7 @@
   "name": "sys-pulse",
   "displayName": "sys-pulse",
   "description": "Read-only local diagnostics for Claude Code: CPU, memory, disk, network, GPU, processes, ports, and Git repo health, plus a skill that knows when to use them.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "author": {
     "name": "latentnull",
     "url": "https://github.com/latentnull"

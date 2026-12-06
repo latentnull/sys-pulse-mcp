@@ -3,7 +3,7 @@
   "name": "io.github.latentnull/sys-pulse-mcp",
   "title": "sys-pulse",
   "description": "Read-only local diagnostics: CPU, memory, disk, network, GPU, processes, ports, Git repos.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "repository": {
     "url": "https://github.com/latentnull/sys-pulse-mcp",
     "source": "github"
@@ -12,14 +12,14 @@
     {
       "registryType": "cargo",
       "identifier": "sys-pulse-mcp",
-      "version": "0.8.0",
+      "version": "0.9.0",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/latentnull/sys-pulse-mcp/releases/download/v0.8.0/sys-pulse-mcp-v0.8.0.mcpb",
+      "identifier": "https://github.com/latentnull/sys-pulse-mcp/releases/download/v0.9.0/sys-pulse-mcp-v0.9.0.mcpb",
       "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "transport": {
         "type": "stdio"

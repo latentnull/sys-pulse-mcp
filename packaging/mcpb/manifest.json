@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "sys-pulse-mcp",
   "display_name": "sys-pulse",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Read-only local diagnostics: CPU, memory, disk, network, GPU, processes, ports, and Git repo health.",
   "long_description": "sys-pulse lets Claude observe this machine without changing it. It reports CPU, memory, and swap usage, the busiest processes, which process owns a port, disk space and disk I/O, network throughput, NVIDIA GPU usage, hardware temperatures, which process holds a file open, and the state and build-cache size of Git repositories inside the folders you allow. Every tool is read-only; it runs no shell and opens no network connections.",
   "author": {

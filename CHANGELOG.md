@@ -74,7 +74,7 @@
 - docs(readme): document prebuilt-binary installs and Windows GNU toolchain requirements (MinGW `dlltool` and `as`).
 - chore(release): bump the crate to 0.8.0 and promote the unreleased changes to v0.8.
 
-## Unreleased
+## v0.9 — Distribution, Supply Chain & File and Thermal Diagnostics
 
 - chore(license): dual-license the project under MIT OR Apache-2.0 with `LICENSE-MIT`, `LICENSE-APACHE`, and a README license section.
 - build(cargo): add crates.io metadata (license, keywords, categories, packaged file list), verified with `cargo publish --dry-run`, and move off the yanked `sha2` 0.11.2 and `pin-project-lite` 0.2.18.
@@ -101,3 +101,4 @@
 - feat(processes): full `top_processes` entries include `parent_pid` and `parent_name` to tie helper processes to their app.
 - docs(skill): add "file is in use" and overheating workflows, parent-process hints, new error codes, and trigger evals.
 - docs(examples): add `docs/examples.md` walking through port, file-lock, and slow-build sessions.
+- chore(release): bump the crate, plugin, bundle, and registry manifests to 0.9.0 and promote the unreleased changes to v0.9.

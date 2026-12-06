@@ -11,7 +11,7 @@ release is supported.
 
 | Version | Supported |
 | --- | --- |
-| Latest release (currently 0.8.x) | Yes |
+| Latest release (currently 0.9.x) | Yes |
 | Older releases | No; please upgrade |
 
 ## Guarantees
