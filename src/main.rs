@@ -26,11 +26,14 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     if options.show_help {
         eprintln!(
-            "sys-pulse-mcp [--allow-dir <path>]...\n\
+            "sys-pulse-mcp [--allow-dir <path>]... [--sample-interval-secs <seconds>]\n\
              \n\
              --allow-dir <path>  Allow repositories beneath this directory (repeatable).\n\
-             --sample-interval-secs <seconds>  Set telemetry sampling interval (default 2).\n\
-             When omitted, SYS_PULSE_ALLOWED_BASES is used, then the current directory."
+             --sample-interval-secs <seconds>  Set telemetry sampling interval, 1-3600 (default 2).\n\
+             -h, --help  Show this help.\n\
+             \n\
+             Without --allow-dir, SYS_PULSE_ALLOWED_BASES is used, then the current directory.\n\
+             SYS_PULSE_SAMPLE_INTERVAL_SECS sets the default sampling interval."
         );
         return Ok(());
     }

@@ -60,8 +60,8 @@ All tools are read-only and use object-shaped JSON input schemas.
 | `system_overview` | `{}` | CPU count and usage, total/available RAM, OS details, host name, and uptime. |
 | `disk_usage` | `{}` | Mounted disks with filesystem, mount point, and total/available bytes. |
 | `repo_status` | `{"path":"relative/repo"}` | Canonical path, branch, dirty-file count, and latest commit summary. |
-| `top_processes` | `{"limit":10,"sort":"cpu","compact":true}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. `compact` is optional. |
-| `port_check` | `{"ports":[80,443],"compact":true}` | Listening state and process attribution for requested local TCP ports. `compact` omits names and command lines. |
+| `top_processes` | `{"limit":10,"sort":"cpu"}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. Optional `compact` returns only the count and the single top process. |
+| `port_check` | `{"ports":[80,443],"compact":true}` | Listening state and owning process for requested local TCP ports (IPv4 and IPv6, any local address). `compact` omits names and command lines. |
 | `gpu_telemetry` | `{"compact":true}` | NVIDIA GPU name, VRAM, temperature, and utilization using NVML. `compact` returns a short per-device summary. |
 | `workspace_pulse` | `{"path":"relative/repo","compact":true}` | Allowlisted Git status, unpushed count when an upstream is configured, and sizes of common build caches. |
 
@@ -85,6 +85,8 @@ directories and does not execute arbitrary shell commands or follow symlinks.
 - `sys://telemetry/trends` provides the bounded recent CPU, memory, and swap
   samples and aggregate statistics, including CPU p95 and memory delta in
   MB/minute.
+- `sys://config/allowed-bases` lists the configured allowed base directories
+  and the relative-path rule, so a client can build valid repository paths.
 - The `sys://repositories/{path}` resource template provides JSON Git status
   for a repository beneath an allowed base directory. The `{path}` value must
   be relative and cannot traverse outside configured roots.

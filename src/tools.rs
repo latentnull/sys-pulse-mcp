@@ -28,6 +28,7 @@ const DEFAULT_PROCESS_LIMIT: usize = 10;
 const MAX_PROCESS_LIMIT: usize = 100;
 const MAX_PORTS_PER_REQUEST: usize = 64;
 const WORKSPACE_CACHES: [&str; 4] = ["target", "node_modules", ".venv", "dist"];
+const ALLOWED_BASES_URI: &str = "sys://config/allowed-bases";
 
 /// Empty input for the system overview tool.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -167,7 +168,7 @@ impl SysPulseServer {
 impl SysPulseServer {
     /// Report CPU, memory, operating system, and uptime details.
     #[tool(
-        description = "Return CPU count and usage, total and available RAM, OS details, and uptime.",
+        description = "Return a single current reading of CPU count and usage, total and available RAM, OS details, host name, and uptime. Use as the first check for slowness or memory pressure; for sustained load read the sys://telemetry/trends resource instead of calling this repeatedly.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     fn system_overview(
@@ -185,7 +186,7 @@ impl SysPulseServer {
 
     /// List top processes, sorted by CPU or resident memory.
     #[tool(
-        description = "List the top local processes by CPU usage or resident memory. Results are limited to at most 100 entries.",
+        description = "List the busiest local processes sorted by `cpu` (default) or `memory`, limit 1 to 100 (default 10). Use to find what is consuming CPU or RAM. Per-process CPU can exceed 100 on multi-core machines. compact=true returns only the single top process, so omit it when you need a ranked list.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     fn top_processes(&self, Parameters(input): Parameters<TopProcessesInput>) -> CallToolResult {
@@ -220,9 +221,9 @@ impl SysPulseServer {
         }
     }
 
-    /// Check whether local TCP ports accept connections on loopback.
+    /// Report which local processes own listening TCP sockets on the requested ports.
     #[tool(
-        description = "Check a bounded list of TCP ports on local loopback only; this does not contact remote hosts.",
+        description = "Find which local process (PID, name, command line) is listening on each requested TCP port, for IPv4 and IPv6 on any local address. Use for 'port already in use' or 'what is running on port N'. Reads the OS socket table only; it never opens connections and cannot check remote hosts. Accepts 1 to 64 ports. Owner details may require elevated permissions.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     fn port_check(&self, Parameters(input): Parameters<PortCheckInput>) -> CallToolResult {
@@ -250,11 +251,11 @@ impl SysPulseServer {
 
     /// Return NVIDIA GPU metrics when NVML and a compatible device are available.
     #[tool(
-        description = "Return NVIDIA GPU name, VRAM usage, temperature, and utilization using NVML.",
+        description = "Return NVIDIA GPU name, VRAM usage, temperature, and utilization via NVML. Use only for GPU-bound workloads (ML training, rendering, games) or VRAM questions. Returns GPU_TELEMETRY_UNAVAILABLE on machines without an NVIDIA GPU or driver; do not retry.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn gpu_telemetry(&self, Parameters(_input): Parameters<GpuTelemetryInput>) -> CallToolResult {
-        let compact = _input.compact.unwrap_or(false);
+    fn gpu_telemetry(&self, Parameters(input): Parameters<GpuTelemetryInput>) -> CallToolResult {
+        let compact = input.compact.unwrap_or(false);
         match self.provider.gpu_telemetry() {
             Ok(gpus) => {
                 let result = json!({ "gpus": gpus });
@@ -270,7 +271,7 @@ impl SysPulseServer {
 
     /// Summarize repository status and common build-cache disk usage.
     #[tool(
-        description = "Report Git branch, dirty state, unpushed commit count, and sizes of common build caches beneath an allowlisted repository.",
+        description = "Report Git branch, dirty-file count, commits ahead of the upstream, and sizes of the target, node_modules, .venv, and dist folders for a repository beneath an allowed base. Use for 'ready to push?' or 'how big are my build caches'. Slower than repo_status because it walks cache folders; prefer compact=true. path is relative to an allowed base (see sys://config/allowed-bases).",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     fn workspace_pulse(
@@ -292,7 +293,7 @@ impl SysPulseServer {
 
     /// List mounted disks and their capacity.
     #[tool(
-        description = "List mounted disks and partitions with filesystem, mount point, total space, and available space.",
+        description = "List mounted disks and partitions with filesystem, mount point, total bytes, and available bytes. Use for low-disk-space questions or slow installs and saves.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     fn disk_usage(&self, Parameters(_input): Parameters<DiskUsageInput>) -> CallToolResult {
@@ -307,7 +308,7 @@ impl SysPulseServer {
 
     /// Return the current branch, dirty-file count, and latest commit for a repository.
     #[tool(
-        description = "Inspect a Git repository located beneath an allowed base path. Paths must be relative and cannot traverse outside configured bases.",
+        description = "Return the current branch, dirty-file count, and latest commit for a Git repository beneath an allowed base. Fast; use when only branch and working-tree state matter (use workspace_pulse for unpushed commits and cache sizes). path is relative to an allowed base (see sys://config/allowed-bases), or \".\" for the base itself; absolute paths and .. are rejected.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
     fn repo_status(&self, Parameters(input): Parameters<RepoStatusInput>) -> CallToolResult {
@@ -399,7 +400,13 @@ impl ServerHandler for SysPulseServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "Read-only local system telemetry, allowlisted repository inspection, and diagnostic prompts.",
+            "Read-only local diagnostics: CPU, memory, disk, process, listening-port, and NVIDIA \
+             GPU telemetry plus allowlisted Git repository status. Nothing here modifies the \
+             system or contacts remote hosts. Repository tools take a path relative to an \
+             allowed base; read sys://config/allowed-bases if unsure, and use \".\" for a base \
+             that is itself the repository. For sustained slowness read sys://telemetry/trends \
+             rather than sampling system_overview repeatedly. Prefer compact=true on port_check, \
+             gpu_telemetry, and workspace_pulse.",
         )
     }
 
@@ -417,6 +424,12 @@ impl ServerHandler for SysPulseServer {
             Resource::new("sys://telemetry/trends", "Telemetry trends")
                 .with_description(
                     "Bounded recent CPU, memory, and swap samples with rolling statistics.",
+                )
+                .with_mime_type("application/json"),
+            Resource::new(ALLOWED_BASES_URI, "Allowed repository bases")
+                .with_description(
+                    "Directories that repository paths are resolved against. Read this before \
+                     calling repo_status, workspace_pulse, or pre_push_check with an unknown path.",
                 )
                 .with_mime_type("application/json"),
         ]))
@@ -467,6 +480,15 @@ impl ServerHandler for SysPulseServer {
             })?;
             let text = serde_json::to_string_pretty(&trends.trends()).map_err(|error| {
                 ErrorData::internal_error(format!("Could not serialize trends: {error}"), None)
+            })?;
+            ResourceContents::text(text, request.uri)
+        } else if request.uri == ALLOWED_BASES_URI {
+            let bases = allowed_bases_data(&self.allowed_bases);
+            let text = serde_json::to_string_pretty(&bases).map_err(|error| {
+                ErrorData::internal_error(
+                    format!("Could not serialize allowed bases: {error}"),
+                    None,
+                )
             })?;
             ResourceContents::text(text, request.uri)
         } else if let Some(path) = request.uri.strip_prefix("sys://repositories/") {
@@ -778,10 +800,43 @@ fn resolve_repo_path(requested_path: &str, bases: &[PathBuf]) -> Result<PathBuf,
         }
     }
 
+    let base_names = bases
+        .iter()
+        .map(|base| {
+            base.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_base(base))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(RepoStatusError::new(
         "PATH_NOT_ALLOWED",
-        "The path does not resolve to an existing directory beneath an allowed base.",
+        format!(
+            "The path does not resolve to an existing directory beneath an allowed base. \
+             Allowed bases: {base_names}. Read {ALLOWED_BASES_URI} for their full paths."
+        ),
     ))
+}
+
+/// Render a canonical base path without the Windows verbatim (`\\?\`) prefix.
+fn display_base(path: &Path) -> String {
+    let rendered = path.display().to_string();
+    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        rendered
+    }
+}
+
+fn allowed_bases_data(bases: &[PathBuf]) -> Value {
+    json!({
+        "allowed_bases": bases.iter().map(|base| display_base(base.as_path())).collect::<Vec<_>>(),
+        "path_rule": "Pass repository paths relative to one of these directories, for example \
+                      \"my-repo\", or \".\" for a base that is itself the repository. Absolute \
+                      paths and \"..\" segments are rejected.",
+    })
 }
 
 fn run_git<const N: usize>(
@@ -834,9 +889,9 @@ fn count_dirty_files(status: &[u8]) -> usize {
 mod tests {
     use super::{
         DiagnoseBottleneckArguments, PrePushCheckArguments, ProcessSort, RepoStatusError,
-        SysPulseServer, TopProcessesInput, compact_gpu_result, compact_port_result,
-        compact_process_result, count_dirty_files, gpu_unavailable_result, resolve_repo_path,
-        workspace_cache_sizes,
+        SysPulseServer, TopProcessesInput, allowed_bases_data, compact_gpu_result,
+        compact_port_result, compact_process_result, count_dirty_files, display_base,
+        gpu_unavailable_result, resolve_repo_path, workspace_cache_sizes,
     };
     use rmcp::{ServerHandler, handler::server::wrapper::Parameters};
     use serde_json::json;
@@ -920,6 +975,46 @@ mod tests {
 
         fs::remove_dir_all(root).expect("test directory should be removed");
         fs::remove_dir_all(outside).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn path_not_allowed_error_names_the_allowed_bases() {
+        let root = temporary_directory("named-base");
+        let root_name = root
+            .file_name()
+            .expect("temporary directory has a name")
+            .to_string_lossy()
+            .into_owned();
+
+        let error = resolve_repo_path("missing", std::slice::from_ref(&root))
+            .expect_err("missing directory should be rejected");
+        assert_eq!(error.code, "PATH_NOT_ALLOWED");
+        assert!(error.message.contains(&root_name));
+        assert!(error.message.contains("sys://config/allowed-bases"));
+
+        fs::remove_dir_all(root).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn allowed_bases_data_lists_display_paths_and_rule() {
+        let data = allowed_bases_data(&[PathBuf::from("base-one"), PathBuf::from("base-two")]);
+        assert_eq!(data["allowed_bases"][0], "base-one");
+        assert_eq!(data["allowed_bases"][1], "base-two");
+        let rule = data["path_rule"].as_str().expect("rule is text");
+        assert!(rule.contains("relative"));
+    }
+
+    #[test]
+    fn display_base_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            display_base(&PathBuf::from(r"\\?\C:\Work\Projects")),
+            r"C:\Work\Projects"
+        );
+        assert_eq!(
+            display_base(&PathBuf::from(r"\\?\UNC\server\share")),
+            r"\\server\share"
+        );
+        assert_eq!(display_base(&PathBuf::from("plain/base")), "plain/base");
     }
 
     #[test]
