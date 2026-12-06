@@ -22,9 +22,18 @@ with Rust, [`rmcp`](https://crates.io/crates/rmcp), Tokio, and `sysinfo`.
 - Structured diagnosis and pre-push prompt workflows.
 - Stdio JSON-RPC is kept on stdout; diagnostic and sampler logs go to stderr.
 
+## Install
+
+Prebuilt binaries for Windows (x86_64), Linux (x86_64), and macOS (Apple
+silicon) are attached to each [GitHub Release](https://github.com/latentnull/sys-pulse-mcp/releases),
+with a `.sha256` checksum next to every archive. Extract the archive and point
+your MCP client (or `SYS_PULSE_BIN` in `.mcp.json`) at the `sys-pulse-mcp`
+binary inside. Building from source is only needed for development.
+
 ## Requirements
 
-- Rust 1.95 or newer.
+- Rust 1.95 or newer to build from source (the `rust-version` in `Cargo.toml`,
+  checked in CI).
 - Git on `PATH` for repository tools, resources, and prompts.
 - NVIDIA drivers/NVML and a supported NVIDIA GPU only for `gpu_telemetry`.
   Other tools work without NVIDIA hardware.
@@ -35,6 +44,13 @@ with Rust, [`rmcp`](https://crates.io/crates/rmcp), Tokio, and `sysinfo`.
 cargo build --release
 cargo run --release -- --allow-dir C:\Work\Projects
 ```
+
+On Windows, the default MSVC toolchain needs the Visual Studio C++ Build Tools.
+Without them, use the GNU toolchain
+(`rustup default stable-x86_64-pc-windows-gnu`) plus a MinGW-w64 distribution
+such as WinLibs (`winget install BrechtSanders.WinLibs.POSIX.UCRT`): the
+Windows crates need MinGW's `dlltool` and `as` on `PATH`, which the Rust GNU
+toolchain does not ship.
 
 `--allow-dir <path>` may be repeated to authorize multiple repository roots.
 When no CLI paths are supplied, the server reads `SYS_PULSE_ALLOWED_BASES`
@@ -188,7 +204,9 @@ python scripts/smoke_test.py      # end-to-end MCP stdio check against the relea
 python scripts/validate_skill.py  # skill naming/frontmatter/links, .mcp.json, trigger evals
 ```
 
-GitHub Actions runs formatting, Clippy, tests, and the smoke test on both Ubuntu
-and Windows, plus skill validation. Sample prompts that should and should not
+GitHub Actions runs formatting, Clippy (all targets), tests, and the smoke test
+on Ubuntu and Windows with a shared build cache, checks the build on the
+minimum supported Rust version, and validates the skill. Pushing a `v*` tag runs
+the release workflow, which builds, smoke-tests, and publishes the binaries. Sample prompts that should and should not
 trigger the skill live in [evals/trigger-prompts.json](evals/trigger-prompts.json).
 See [CHANGELOG.md](CHANGELOG.md) for the versioned feature history.

@@ -9,8 +9,9 @@ permissions:
 
 jobs:
   rust:
-    name: Format, lint, and test
+    name: Format, lint, and test (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -21,16 +22,33 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --check
-      - name: Run Clippy
-        run: cargo clippy -- -D warnings
+      - name: Run Clippy on all targets
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
       - name: MCP stdio smoke test
         run: python scripts/smoke_test.py
+
+  msrv:
+    name: Minimum supported Rust (1.95)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Rust 1.95
+        uses: dtolnay/rust-toolchain@1.95
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: Check build on the MSRV
+        run: cargo check --all-targets --locked
 
   skill:
     name: Validate skill and MCP config

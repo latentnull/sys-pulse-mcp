@@ -49,7 +49,7 @@
 - docs(readme): add an Actions status badge and refresh the MCP client configuration and CLI guidance.
 - docs(changelog): audit versioned release history and use consistent Conventional Commit bullets.
 
-## Unreleased
+## v0.8 — Claude Code Skill, Responsive Handlers & I/O Diagnostics
 
 - fix(mcp): correct the `port_check` tool description to say it reads local listening sockets (IPv4 and IPv6, any local address) and attributes owners, rather than probing loopback connections.
 - feat(mcp): add a `sys://config/allowed-bases` resource and name the allowed bases in `PATH_NOT_ALLOWED` errors so clients can build valid relative paths.
@@ -68,3 +68,8 @@
 - feat(diagnostics): add `network_io` and `disk_io` tools that measure per-interface and per-disk throughput over a bounded window.
 - feat(workspace): size `.next`, `build`, `__pycache__`, `.gradle`, and `.turbo` by default and accept validated `extra_caches` names.
 - feat(mcp): advertise an `outputSchema` for every tool and validate live results against it in the smoke test.
+- build(release): publish Windows, Linux, and macOS binaries with SHA-256 checksums from a tag-triggered release workflow that smoke-tests each build.
+- ci(github-actions): cache Rust builds, run Clippy on all targets with `--locked`, and keep the OS matrix running when one platform fails.
+- build(cargo): declare `rust-version = "1.95"` and package metadata, and check the build on that version in CI.
+- docs(readme): document prebuilt-binary installs and Windows GNU toolchain requirements (MinGW `dlltool` and `as`).
+- chore(release): bump the crate to 0.8.0 and promote the unreleased changes to v0.8.
