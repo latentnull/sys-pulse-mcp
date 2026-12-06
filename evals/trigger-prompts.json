@@ -1,0 +1,27 @@
+{
+  "sys-pulse-diagnostics": {
+    "should_trigger": [
+      "My laptop has been crawling for the last few minutes, what's hogging it?",
+      "Why is my Rust build so slow right now? Check CPU and memory.",
+      "Something is eating all my RAM, can you find out what?",
+      "npm run dev says port 3000 is already in use. What's on it?",
+      "What process is listening on 5432?",
+      "How much space are target and node_modules taking in this repo?",
+      "Am I running out of disk space?",
+      "Is this repo clean and ready to push?",
+      "How much VRAM is my training run using?",
+      "Is memory usage creeping up over time on this box?"
+    ],
+    "should_not_trigger": [
+      "Kill the process on port 3000.",
+      "Is https://example.com up? Check if port 443 responds.",
+      "Push my branch to origin.",
+      "Delete node_modules and reinstall.",
+      "Optimize this SQL query, it's slow.",
+      "What's the CPU usage of my AWS EC2 instance?",
+      "Write a Python script that monitors CPU usage.",
+      "Explain what p95 latency means."
+    ],
+    "notes": "Negatives cover acting rather than observing (kill, push, delete), remote or cloud targets, code-level slowness, and general questions about the same vocabulary. Use with skill-creator's description-optimization loop or check manually in a fresh Claude Code session."
+  }
+}

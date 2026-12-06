@@ -56,4 +56,5 @@
 - docs(mcp): add "use when" routing guidance to every tool description and expand the server instructions.
 - feat(skill): add the `sys-pulse-diagnostics` Claude Code skill with diagnostic workflows and an error-code recovery reference.
 - feat(config): add a project `.mcp.json` driven by `SYS_PULSE_BIN`, `SYS_PULSE_ALLOWED_BASES`, and `SYS_PULSE_SAMPLE_INTERVAL_SECS`.
+- test(ci): add `scripts/validate_skill.py`, an end-to-end `scripts/smoke_test.py`, and trigger evals; run both scripts in CI.
 - fix(cli): list `--sample-interval-secs`, its range, and `--help` in the help text.

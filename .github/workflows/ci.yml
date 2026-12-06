@@ -27,3 +27,16 @@ jobs:
         run: cargo clippy -- -D warnings
       - name: Run tests
         run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+      - name: MCP stdio smoke test
+        run: python scripts/smoke_test.py
+
+  skill:
+    name: Validate skill and MCP config
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Validate skill, .mcp.json, and trigger evals
+        run: python3 scripts/validate_skill.py

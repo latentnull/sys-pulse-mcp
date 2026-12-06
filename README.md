@@ -174,7 +174,12 @@ repositories and invokes Git with argument arrays, never through a shell.
 cargo fmt --check
 cargo clippy -- -D warnings
 cargo test
+cargo build --release
+python scripts/smoke_test.py      # end-to-end MCP stdio check against the release binary
+python scripts/validate_skill.py  # skill naming/frontmatter/links, .mcp.json, trigger evals
 ```
 
-GitHub Actions runs formatting, Clippy, and tests on both Ubuntu and Windows.
+GitHub Actions runs formatting, Clippy, tests, and the smoke test on both Ubuntu
+and Windows, plus skill validation. Sample prompts that should and should not
+trigger the skill live in [evals/trigger-prompts.json](evals/trigger-prompts.json).
 See [CHANGELOG.md](CHANGELOG.md) for the versioned feature history.
