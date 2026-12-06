@@ -1,0 +1,64 @@
+name: Bug report
+description: A tool, resource, or prompt returned something wrong or failed.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For security problems, use private vulnerability
+        reporting instead (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release tag from the archive name, or the commit (`git rev-parse HEAD`) if built from source.
+      placeholder: v0.8.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client
+      placeholder: Claude Code 2.x, Claude Desktop, other
+  - type: input
+    id: tool
+    attributes:
+      label: Tool, resource, or prompt
+      placeholder: "port_check, sys://telemetry/trends, ..."
+    validations:
+      required: true
+  - type: textarea
+    id: request
+    attributes:
+      label: Arguments sent
+      description: The tool arguments or resource URI. Remove anything private.
+      render: json
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The result or error, including any `error_code`. Remove anything private.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server stderr log (optional)
+      render: text

@@ -73,3 +73,11 @@
 - build(cargo): declare `rust-version = "1.95"` and package metadata, and check the build on that version in CI.
 - docs(readme): document prebuilt-binary installs and Windows GNU toolchain requirements (MinGW `dlltool` and `as`).
 - chore(release): bump the crate to 0.8.0 and promote the unreleased changes to v0.8.
+
+## Unreleased
+
+- chore(license): dual-license the project under MIT OR Apache-2.0 with `LICENSE-MIT`, `LICENSE-APACHE`, and a README license section.
+- build(cargo): add crates.io metadata (license, keywords, categories, packaged file list), verified with `cargo publish --dry-run`, and move off the yanked `sha2` 0.11.2 and `pin-project-lite` 0.2.18.
+- docs(security): add `SECURITY.md` with the read-only guarantees, scope, and private vulnerability reporting.
+- docs(contributing): add `CONTRIBUTING.md` covering ground rules, checks, the tool-change checklist, and commit conventions, plus a pull request template.
+- chore(github): add bug report and feature request issue forms that route security reports to private advisories.

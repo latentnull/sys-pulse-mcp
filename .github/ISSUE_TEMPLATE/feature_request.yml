@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest a new diagnostic, tool option, or platform.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What question should the server help answer?
+      description: Describe the situation, for example "my build is slow and I can't tell if it's disk-bound".
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed tool or change
+      description: Inputs and outputs you'd expect. Keep in mind every tool must stay read-only.
+  - type: dropdown
+    id: platforms
+    attributes:
+      label: Platforms that matter to you
+      multiple: true
+      options:
+        - Windows
+        - Linux
+        - macOS
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I'd like to implement this myself

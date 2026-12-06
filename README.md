@@ -1,6 +1,8 @@
 # sys-pulse-mcp
 
-[![CI](https://github.com/Zepyrnex/sys-pulse-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zepyrnex/sys-pulse-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/latentnull/sys-pulse-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/latentnull/sys-pulse-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/latentnull/sys-pulse-mcp)](https://github.com/latentnull/sys-pulse-mcp/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
 A read-only, stdio-based [Model Context Protocol](https://modelcontextprotocol.io/)
 server for local system telemetry, Git status, and practical diagnostics. Built
@@ -210,3 +212,23 @@ minimum supported Rust version, and validates the skill. Pushing a `v*` tag runs
 the release workflow, which builds, smoke-tests, and publishes the binaries. Sample prompts that should and should not
 trigger the skill live in [evals/trigger-prompts.json](evals/trigger-prompts.json).
 See [CHANGELOG.md](CHANGELOG.md) for the versioned feature history.
+
+## Contributing and security
+
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
+checks, and commit conventions. To report a vulnerability, follow
+[SECURITY.md](SECURITY.md) rather than opening a public issue.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
