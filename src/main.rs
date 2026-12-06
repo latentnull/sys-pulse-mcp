@@ -31,9 +31,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     if options.show_help {
         eprintln!(
-            "sys-pulse-mcp [--allow-dir <path>]... [--sample-interval-secs <seconds>]\n\
+            "sys-pulse-mcp [--allow-dir <path>]... [--sample-interval-secs <seconds>] [<path>...]\n\
              \n\
              --allow-dir <path>  Allow repositories beneath this directory (repeatable).\n\
+             <path>...  Trailing paths are also allowed directories.\n\
              --sample-interval-secs <seconds>  Set telemetry sampling interval, 1-3600 (default 2).\n\
              -V, --version  Print the version and exit.\n\
              -h, --help  Show this help.\n\
@@ -144,6 +145,17 @@ fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions
             continue;
         }
 
+        // A bare path is shorthand for `--allow-dir <path>`. MCP bundle hosts expand a
+        // multi-directory setting into separate trailing arguments, so this form lets
+        // them pass several directories without repeating the flag.
+        if !argument.to_string_lossy().starts_with('-') && !argument.is_empty() {
+            options
+                .allow_dirs
+                .get_or_insert_with(Vec::new)
+                .push(PathBuf::from(argument));
+            continue;
+        }
+
         return Err(format!(
             "Unknown command-line argument: {}",
             argument.to_string_lossy()
@@ -191,6 +203,26 @@ mod tests {
                 show_version: false,
             }
         );
+    }
+
+    #[test]
+    fn cli_treats_bare_paths_as_allowed_directories() {
+        let options = parse_cli_args([
+            OsString::from("--sample-interval-secs"),
+            OsString::from("3"),
+            OsString::from("C:\\Work\\Projects"),
+            OsString::from("D:\\Repositories"),
+        ])
+        .expect("bare paths parse as allowed directories");
+        assert_eq!(
+            options.allow_dirs,
+            Some(vec![
+                PathBuf::from("C:\\Work\\Projects"),
+                PathBuf::from("D:\\Repositories"),
+            ])
+        );
+        assert_eq!(options.sample_interval_secs, 3);
+        assert!(parse_cli_args([OsString::from("-x")]).is_err());
     }
 
     #[test]

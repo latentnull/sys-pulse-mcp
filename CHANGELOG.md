@@ -86,3 +86,8 @@
 - ci(release): fail a release early when the tag does not match the `Cargo.toml` version.
 - ci(release): publish to crates.io after the GitHub Release when a `CARGO_REGISTRY_TOKEN` secret is set.
 - docs(readme): add a crates.io badge and `cargo install` / `cargo binstall` install instructions.
+- feat(plugin): package the repository as a Claude Code plugin and single-plugin marketplace (`/plugin marketplace add latentnull/sys-pulse-mcp`) bundling the server config and skill.
+- feat(cli): accept trailing bare paths as allowed directories, so hosts can expand a multi-folder setting without repeating `--allow-dir`.
+- ci(release): build a cross-platform `.mcpb` MCP Bundle for Claude Desktop and attach it to each release with a checksum.
+- ci(release): add `server.json` and an opt-in MCP Registry publish job (GitHub OIDC, cosign-verified `mcp-publisher`).
+- test(manifests): `validate_skill.py` checks that plugin, bundle, and registry manifests match the `Cargo.toml` version and tool list.

@@ -27,15 +27,32 @@ with Rust, [`rmcp`](https://crates.io/crates/rmcp), Tokio, and `sysinfo`.
 
 ## Install
 
-Prebuilt binaries for Windows (x86_64), Linux (x86_64), and macOS (Apple
-silicon) are attached to each [GitHub Release](https://github.com/latentnull/sys-pulse-mcp/releases),
-with a `.sha256` checksum next to every archive. Extract the archive and point
-your MCP client (or `SYS_PULSE_BIN` in `.mcp.json`) at the `sys-pulse-mcp`
-binary inside.
+### Claude Code plugin
 
-With a Rust toolchain, install from [crates.io](https://crates.io/crates/sys-pulse-mcp)
-instead. `cargo binstall` downloads the matching release binary rather than
-compiling:
+The plugin bundles the MCP server configuration with the
+`sys-pulse-diagnostics` skill. It runs the `sys-pulse-mcp` binary from `PATH`,
+so install the binary first (see [From crates.io](#from-cratesio) or
+[Release archives](#release-archives)), then in Claude Code:
+
+```text
+/plugin marketplace add latentnull/sys-pulse-mcp
+/plugin install sys-pulse@sys-pulse
+```
+
+Set `SYS_PULSE_BIN` to use a binary that is not on `PATH`, and
+`SYS_PULSE_ALLOWED_BASES` to allow repositories outside the project directory.
+
+### Claude Desktop bundle
+
+Each release from v0.8.1 on attaches `sys-pulse-mcp-<version>.mcpb`, an
+[MCP Bundle](https://github.com/modelcontextprotocol/mcpb) with binaries for
+Windows (x86_64), macOS, and Linux (x86_64). Open it with Claude Desktop to
+install; it asks which folders the repository tools may inspect.
+
+### From crates.io
+
+With a Rust toolchain, install from [crates.io](https://crates.io/crates/sys-pulse-mcp).
+`cargo binstall` downloads the matching release binary rather than compiling:
 
 ```sh
 cargo install sys-pulse-mcp      # build from source
@@ -44,6 +61,22 @@ cargo binstall sys-pulse-mcp     # prebuilt binary via cargo-binstall
 
 Both put `sys-pulse-mcp` on `PATH` under `~/.cargo/bin`. Run
 `sys-pulse-mcp --version` to confirm the install.
+
+### Release archives
+
+Prebuilt binaries for Windows (x86_64), Linux (x86_64), and macOS (Apple
+silicon) are attached to each [GitHub Release](https://github.com/latentnull/sys-pulse-mcp/releases),
+with a `.sha256` checksum next to every archive. Extract the archive and point
+your MCP client (or `SYS_PULSE_BIN` in `.mcp.json`) at the `sys-pulse-mcp`
+binary inside.
+
+### MCP Registry
+
+The server is described for the [MCP Registry](https://registry.modelcontextprotocol.io)
+in [`server.json`](server.json), with both the crates.io package and the MCP
+bundle. Registry ownership marker:
+
+- mcp-name: io.github.latentnull/sys-pulse-mcp
 
 ## Requirements
 
@@ -67,7 +100,8 @@ such as WinLibs (`winget install BrechtSanders.WinLibs.POSIX.UCRT`): the
 Windows crates need MinGW's `dlltool` and `as` on `PATH`, which the Rust GNU
 toolchain does not ship.
 
-`--allow-dir <path>` may be repeated to authorize multiple repository roots.
+`--allow-dir <path>` may be repeated to authorize multiple repository roots;
+trailing bare paths (`sys-pulse-mcp C:\Work D:\Repos`) are allowed too.
 When no CLI paths are supplied, the server reads `SYS_PULSE_ALLOWED_BASES`
 (platform-separated paths); if that variable is unset, it uses the process
 working directory. Configured directories are canonicalized and validated at

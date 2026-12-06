@@ -92,9 +92,53 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  mcpb:
+    name: Build MCP bundle
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Assemble and pack the bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          mkdir -p unpack stage/server/win32 stage/server/darwin stage/server/linux mcpb-dist
+          unzip -q "dist/sys-pulse-mcp-$tag-x86_64-pc-windows-msvc.zip" -d unpack
+          tar -xzf "dist/sys-pulse-mcp-$tag-x86_64-unknown-linux-gnu.tar.gz" -C unpack
+          tar -xzf "dist/sys-pulse-mcp-$tag-aarch64-apple-darwin.tar.gz" -C unpack
+          cp "unpack/sys-pulse-mcp-$tag-x86_64-pc-windows-msvc/sys-pulse-mcp.exe" stage/server/win32/
+          cp "unpack/sys-pulse-mcp-$tag-x86_64-unknown-linux-gnu/sys-pulse-mcp" stage/server/linux/
+          cp "unpack/sys-pulse-mcp-$tag-aarch64-apple-darwin/sys-pulse-mcp" stage/server/darwin/
+          chmod +x stage/server/linux/sys-pulse-mcp stage/server/darwin/sys-pulse-mcp
+          cp README.md LICENSE-MIT LICENSE-APACHE stage/
+          jq --arg v "$version" '.version = $v' packaging/mcpb/manifest.json > stage/manifest.json
+          npx --yes @anthropic-ai/mcpb@2.1.2 validate stage/manifest.json
+          bundle="sys-pulse-mcp-$tag.mcpb"
+          npx --yes @anthropic-ai/mcpb@2.1.2 pack stage "mcpb-dist/$bundle"
+          (cd mcpb-dist && sha256sum "$bundle" > "$bundle.sha256")
+          cat "mcpb-dist/$bundle.sha256"
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcpb
+          path: mcpb-dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, mcpb]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -148,3 +192,55 @@ jobs:
       - name: Skip without token
         if: env.CARGO_REGISTRY_TOKEN == ''
         run: echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io publish."
+
+  mcp-registry:
+    name: Publish to the MCP Registry
+    needs: [mcpb, crates-io]
+    # Opt-in: set the repository variable MCP_REGISTRY_PUBLISH to "true". The cargo
+    # package entry needs this version on crates.io, so enable crates.io publishing too.
+    if: vars.MCP_REGISTRY_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.22
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Download bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: mcpb
+          path: mcpb-dist
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob --bundle "$archive.sigstore.json"             --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}"             --certificate-oidc-issuer "https://token.actions.githubusercontent.com"             "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+      - name: Fill in version and bundle checksum
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          sha="$(cut -d' ' -f1 "mcpb-dist/sys-pulse-mcp-$tag.mcpb.sha256")"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/sys-pulse-mcp-$tag.mcpb"
+          jq --arg v "$version" --arg url "$url" --arg sha "$sha" '
+            .version = $v
+            | .packages |= map(
+                if .registryType == "cargo" then .version = $v
+                else .identifier = $url | .fileSha256 = $sha end)
+          ' server.json > server.json.tmp
+          mv server.json.tmp server.json
+          cat server.json
+      - name: Publish
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

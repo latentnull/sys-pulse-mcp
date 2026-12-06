@@ -1,0 +1,17 @@
+{
+  "name": "sys-pulse",
+  "description": "Marketplace for the sys-pulse read-only diagnostics plugin.",
+  "owner": {
+    "name": "latentnull",
+    "url": "https://github.com/latentnull"
+  },
+  "plugins": [
+    {
+      "name": "sys-pulse",
+      "source": "./",
+      "description": "Read-only local diagnostics MCP server plus the sys-pulse-diagnostics skill. Needs the sys-pulse-mcp binary on PATH.",
+      "category": "development",
+      "tags": ["diagnostics", "mcp", "performance"]
+    }
+  ]
+}

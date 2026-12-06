@@ -2,7 +2,8 @@
 """Validate Claude Code skills and MCP config in this repository.
 
 Checks every folder under .claude/skills/ for naming, frontmatter, size, and link
-conventions, validates .mcp.json, and sanity-checks evals/trigger-prompts.json.
+conventions, validates .mcp.json, sanity-checks evals/trigger-prompts.json, and
+checks that the plugin, MCP bundle, and MCP Registry manifests match Cargo.toml.
 Standard library only. Exit code 0 = pass (warnings allowed), 1 = errors found.
 
 Usage: python scripts/validate_skill.py [repo_root]
@@ -163,6 +164,69 @@ def check_evals(root: Path, report: Report) -> None:
                 report.error(f"evals/trigger-prompts.json: {skill}.{kind} needs at least 3 prompts")
 
 
+def load_json(path: Path, root: Path, report: Report) -> dict | None:
+    rel = path.relative_to(root).as_posix()
+    if not path.is_file():
+        report.error(f"{rel}: file is missing")
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        report.error(f"{rel}: invalid JSON ({error})")
+        return None
+    if not isinstance(data, dict):
+        report.error(f"{rel}: top level must be an object")
+        return None
+    return data
+
+
+def check_distribution(root: Path, report: Report) -> None:
+    """Keep every distribution manifest in step with Cargo.toml and the tool list."""
+    cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.MULTILINE)
+    if not match:
+        report.error("Cargo.toml: no package version found")
+        return
+    version = match.group(1)
+
+    plugin = load_json(root / ".claude-plugin" / "plugin.json", root, report)
+    if plugin is not None and plugin.get("version") != version:
+        report.error(f".claude-plugin/plugin.json: version must be {version}")
+
+    marketplace = load_json(root / ".claude-plugin" / "marketplace.json", root, report)
+    if marketplace is not None:
+        names = [entry.get("name") for entry in marketplace.get("plugins", [])]
+        if plugin is not None and plugin.get("name") not in names:
+            report.error(".claude-plugin/marketplace.json: must list the plugin from plugin.json")
+
+    bundle = load_json(root / "packaging" / "mcpb" / "manifest.json", root, report)
+    if bundle is not None:
+        if bundle.get("version") != version:
+            report.error(f"packaging/mcpb/manifest.json: version must be {version}")
+        source = (root / "src" / "tools.rs").read_text(encoding="utf-8")
+        tools = set(re.findall(r"#\[tool\(.*?async fn (\w+)\(", source, re.DOTALL))
+        listed = {tool.get("name") for tool in bundle.get("tools", [])}
+        if tools != listed:
+            report.error(
+                "packaging/mcpb/manifest.json: tools must match src/tools.rs "
+                f"(missing {sorted(tools - listed)}, extra {sorted(listed - tools)})"
+            )
+
+    registry = load_json(root / "server.json", root, report)
+    if registry is not None:
+        if registry.get("version") != version:
+            report.error(f"server.json: version must be {version}")
+        if len(registry.get("description", "")) > 100:
+            report.error("server.json: description must be at most 100 characters")
+        name = registry.get("name", "")
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        if f"mcp-name: {name}" not in readme:
+            report.error(f"README.md: needs a visible `mcp-name: {name}` line for crates.io ownership")
+        for package in registry.get("packages", []):
+            if package.get("registryType") == "cargo" and package.get("version") != version:
+                report.error(f"server.json: cargo package version must be {version}")
+
+
 def main() -> int:
     root = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent)
     report = Report()
@@ -174,6 +238,7 @@ def main() -> int:
         check_skill(folder, root, report)
     check_mcp_config(root, report)
     check_evals(root, report)
+    check_distribution(root, report)
 
     for warning in report.warnings:
         print(f"WARN  {warning}")
