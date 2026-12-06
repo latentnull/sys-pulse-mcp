@@ -1,0 +1,57 @@
+# sys-pulse error codes and recovery
+
+Tool failures come back as a normal tool result with `isError: true` and structured
+content `{"error_code": "...", "message": "..."}`. Read `error_code`, not the message
+text, to decide what to do. Retry at most once, and only where the table says so.
+
+## Input errors (fix the argument, retry once)
+
+| Code | Tool(s) | Cause | Recovery |
+| --- | --- | --- | --- |
+| `INVALID_LIMIT` | `top_processes` | `limit` outside 1–100. | Clamp to 1–100 (10 is a good default) and retry. |
+| `INVALID_PORTS` | `port_check` | Empty `ports` list or more than 64 ports. | Send 1–64 ports; split larger sets across calls. |
+| `INVALID_PATH` | `repo_status`, `workspace_pulse`, `pre_push_check`, `sys://repositories/{path}` | Empty, absolute, or `..`/root-prefixed path. | Convert to a path relative to an allowed base (read `sys://config/allowed-bases`); use `.` for the base itself. |
+| `PATH_NOT_ALLOWED` | same as above | Relative path does not resolve to an existing directory under any allowed base. The message names the base folders. | Read `sys://config/allowed-bases`, recompute the relative path once. If it still fails, tell the user the repo is outside the allowlist and how to add it (`--allow-dir`, or `SYS_PULSE_ALLOWED_BASES` in `.mcp.json`). Do not keep guessing. |
+
+Schema-level mistakes (for example `sort: "disk"` or a port above 65535) are rejected
+by the MCP layer as invalid params before the tool runs. Fix the value to match the
+tool schema (`sort` is `cpu` or `memory`).
+
+## Environment errors (do not retry; report and continue)
+
+| Code | Tool(s) | Cause | Recovery |
+| --- | --- | --- | --- |
+| `GPU_TELEMETRY_UNAVAILABLE` | `gpu_telemetry` | No NVIDIA GPU, driver, or NVML library. | Say GPU metrics are unavailable on this machine. Not an error to escalate. |
+| `GIT_UNAVAILABLE` | repository tools | Git is not on the server process's PATH. | Tell the user to install Git or fix PATH for the MCP server; skip repository checks. |
+| `NOT_A_GIT_REPOSITORY` | repository tools | Directory exists under an allowed base but is not a Git working tree. | Report it. Do not walk up to parent folders. |
+| `GIT_COMMAND_FAILED` | repository tools | Git exited non-zero; `message` holds Git's stderr. | Quote the stderr. A "dubious ownership" message means the user must add the repo to Git's `safe.directory`; suggest the command, do not run it. |
+| `CACHE_INSPECTION_FAILED` | `workspace_pulse` | A cache folder (`target`, `node_modules`, `.venv`, `dist`) could not be read. | Fall back to `repo_status` for branch and dirty state; report that cache sizes are missing. |
+
+## Host inspection errors (report and continue)
+
+| Code | Tool | Recovery |
+| --- | --- | --- |
+| `SYSTEM_INSPECTION_FAILED` | `system_overview` | Use `sys://telemetry/trends` if it has samples; otherwise report. |
+| `PROCESS_INSPECTION_FAILED` | `top_processes` | Report; continue with other tools. |
+| `PORT_LOOKUP_FAILED` | `port_check` | The OS socket table could not be read. Suggest the user run an elevated shell or `netstat -ano` themselves. |
+| `DISK_INSPECTION_FAILED` | `disk_usage` | Report; continue with other tools. |
+
+## Non-error signals worth explaining
+
+- `port_check` with `listening: true` but `attribution_available: false`: the OS hid
+  the owning process (common for system services or other users' processes on
+  Windows and Linux). Say an elevated shell may show it; do not guess the process.
+- `workspace_pulse` with `upstream_status: "not_configured"` and
+  `unpushed_commit_count: null`: there is no tracking branch, so the count is unknown,
+  not zero.
+- `repo_status` / `workspace_pulse` with `branch: null`: detached HEAD.
+- `sys://telemetry/trends` with `sample_count: 0`: the server just started; there is
+  no history yet.
+
+## Resource read errors
+
+Reading `sys://repositories/{path}` with a bad path returns an MCP "resource not
+found" error whose `data.error_code` is one of the repository codes above. Recover the
+same way. An unknown `sys://` URI means a typo; the valid URIs are
+`sys://telemetry/snapshot`, `sys://telemetry/trends`, `sys://config/allowed-bases`,
+and `sys://repositories/{path}`.

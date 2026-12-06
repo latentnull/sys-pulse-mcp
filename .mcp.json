@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "sys-pulse": {
+      "type": "stdio",
+      "command": "${SYS_PULSE_BIN:-target/release/sys-pulse-mcp}",
+      "args": [],
+      "env": {
+        "SYS_PULSE_ALLOWED_BASES": "${SYS_PULSE_ALLOWED_BASES:-.}",
+        "SYS_PULSE_SAMPLE_INTERVAL_SECS": "${SYS_PULSE_SAMPLE_INTERVAL_SECS:-2}"
+      }
+    }
+  }
+}

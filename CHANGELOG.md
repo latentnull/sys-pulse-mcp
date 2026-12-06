@@ -54,4 +54,6 @@
 - fix(mcp): correct the `port_check` tool description to say it reads local listening sockets (IPv4 and IPv6, any local address) and attributes owners, rather than probing loopback connections.
 - feat(mcp): add a `sys://config/allowed-bases` resource and name the allowed bases in `PATH_NOT_ALLOWED` errors so clients can build valid relative paths.
 - docs(mcp): add "use when" routing guidance to every tool description and expand the server instructions.
+- feat(skill): add the `sys-pulse-diagnostics` Claude Code skill with diagnostic workflows and an error-code recovery reference.
+- feat(config): add a project `.mcp.json` driven by `SYS_PULSE_BIN`, `SYS_PULSE_ALLOWED_BASES`, and `SYS_PULSE_SAMPLE_INTERVAL_SECS`.
 - fix(cli): list `--sample-interval-secs`, its range, and `--help` in the help text.

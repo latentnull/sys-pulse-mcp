@@ -105,6 +105,26 @@ analysis and checks; they do not run shell commands or modify repositories.
 
 ## MCP client configuration
 
+### Claude Code (project `.mcp.json` and skill)
+
+This repository ships a project-scoped [`.mcp.json`](.mcp.json) and a
+[`sys-pulse-diagnostics`](.claude/skills/sys-pulse-diagnostics/SKILL.md) skill
+that teaches Claude when and how to use the tools. Build once with
+`cargo build --release`, then open the folder in Claude Code and approve the
+`sys-pulse` server when prompted. Defaults can be overridden with environment
+variables set before launching Claude Code; no secrets are required.
+
+| Variable | Default in `.mcp.json` | Purpose |
+| --- | --- | --- |
+| `SYS_PULSE_BIN` | `target/release/sys-pulse-mcp` | Path to the server binary. |
+| `SYS_PULSE_ALLOWED_BASES` | `.` (this repository only) | Platform-separated (`;` on Windows, `:` elsewhere) directories whose repositories may be inspected. |
+| `SYS_PULSE_SAMPLE_INTERVAL_SECS` | `2` | Background sampling interval, 1–3600 seconds. |
+
+Clients can read the `sys://config/allowed-bases` resource to discover the
+configured directories before passing a relative repository path.
+
+### Other MCP clients
+
 Example stdio-server configuration for an MCP client that accepts `command` and
 `args`:
 
@@ -136,6 +156,9 @@ directories. Alternatively, omit those arguments and configure
 - `src/telemetry.rs` defines the `TelemetryProvider` boundary, the host-backed
   `SystemTelemetryProvider`, the test-only deterministic mock provider, and
   the bounded sample history and trend calculations.
+- `.claude/skills/sys-pulse-diagnostics/` teaches Claude which tools to call
+  for common questions and how to recover from each `error_code`
+  (`references/error-codes.md`).
 - `src/tools.rs` contains typed tool and prompt routers, MCP resource handlers,
   allowlisted repository inspection, workspace cache sizing, and compact
   response formatting.
