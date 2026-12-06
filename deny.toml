@@ -1,0 +1,24 @@
+# cargo-deny policy, checked in CI by the `Dependency policy` job.
+# Run locally with `cargo deny check` (install: `cargo install cargo-deny`).
+
+[graph]
+all-features = true
+
+[advisories]
+# Security advisories always fail. Unmaintained notices fail only for direct
+# dependencies; transitive ones are reported upstream instead.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+# Every license here is compatible with distributing under MIT OR Apache-2.0.
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

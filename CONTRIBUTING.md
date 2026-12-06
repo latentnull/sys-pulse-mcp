@@ -45,7 +45,8 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo build --release
 python scripts/smoke_test.py      # end-to-end MCP stdio check
-python scripts/validate_skill.py  # skill, .mcp.json, and trigger evals
+python scripts/validate_skill.py  # skill, .mcp.json, trigger evals, manifests
+cargo deny check                  # optional locally; CI runs it
 ```
 
 ## Adding or changing a tool

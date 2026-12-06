@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - "v*"
+  # Manual runs build, smoke-test, and package every target without publishing,
+  # so release changes can be checked before tagging.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,18 +15,26 @@ jobs:
   verify-version:
     name: Verify tag matches Cargo.toml
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
       - name: Compare tag and crate version
+        id: version
         run: |
           crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          tag_version="${GITHUB_REF_NAME#v}"
-          if [ "$crate_version" != "$tag_version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
-            exit 1
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [ "$crate_version" != "$tag_version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
+              exit 1
+            fi
+            echo "Releasing version $crate_version"
+          else
+            echo "Dry run for version $crate_version; nothing will be published"
           fi
-          echo "Releasing version $crate_version"
+          echo "tag=v$crate_version" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
@@ -34,14 +45,26 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
+            smoke: true
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            smoke: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
+            smoke: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            smoke: true
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
+            smoke: true
+          # Cross-compiled on Apple silicon, so it cannot be smoke-tested natively.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            smoke: false
     runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ needs.verify-version.outputs.tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -56,6 +79,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke test the release binary
+        if: matrix.smoke
         shell: bash
         run: |
           binary="target/${{ matrix.target }}/release/sys-pulse-mcp"
@@ -65,7 +89,7 @@ jobs:
       - name: Package archive
         shell: bash
         run: |
-          name="sys-pulse-mcp-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="sys-pulse-mcp-${RELEASE_TAG}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp README.md CHANGELOG.md "dist/$name/"
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -94,8 +118,11 @@ jobs:
 
   mcpb:
     name: Build MCP bundle
-    needs: build
-    runs-on: ubuntu-latest
+    needs: [verify-version, build]
+    # macOS runner so lipo can merge both Mac binaries into one universal binary.
+    runs-on: macos-latest
+    env:
+      RELEASE_TAG: ${{ needs.verify-version.outputs.tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -112,22 +139,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="$RELEASE_TAG"
           version="${tag#v}"
           mkdir -p unpack stage/server/win32 stage/server/darwin stage/server/linux mcpb-dist
           unzip -q "dist/sys-pulse-mcp-$tag-x86_64-pc-windows-msvc.zip" -d unpack
           tar -xzf "dist/sys-pulse-mcp-$tag-x86_64-unknown-linux-gnu.tar.gz" -C unpack
           tar -xzf "dist/sys-pulse-mcp-$tag-aarch64-apple-darwin.tar.gz" -C unpack
+          tar -xzf "dist/sys-pulse-mcp-$tag-x86_64-apple-darwin.tar.gz" -C unpack
           cp "unpack/sys-pulse-mcp-$tag-x86_64-pc-windows-msvc/sys-pulse-mcp.exe" stage/server/win32/
           cp "unpack/sys-pulse-mcp-$tag-x86_64-unknown-linux-gnu/sys-pulse-mcp" stage/server/linux/
-          cp "unpack/sys-pulse-mcp-$tag-aarch64-apple-darwin/sys-pulse-mcp" stage/server/darwin/
+          lipo -create -output stage/server/darwin/sys-pulse-mcp \
+            "unpack/sys-pulse-mcp-$tag-aarch64-apple-darwin/sys-pulse-mcp" \
+            "unpack/sys-pulse-mcp-$tag-x86_64-apple-darwin/sys-pulse-mcp"
+          lipo -info stage/server/darwin/sys-pulse-mcp
           chmod +x stage/server/linux/sys-pulse-mcp stage/server/darwin/sys-pulse-mcp
           cp README.md LICENSE-MIT LICENSE-APACHE stage/
           jq --arg v "$version" '.version = $v' packaging/mcpb/manifest.json > stage/manifest.json
           npx --yes @anthropic-ai/mcpb@2.1.2 validate stage/manifest.json
           bundle="sys-pulse-mcp-$tag.mcpb"
           npx --yes @anthropic-ai/mcpb@2.1.2 pack stage "mcpb-dist/$bundle"
-          (cd mcpb-dist && sha256sum "$bundle" > "$bundle.sha256")
+          (cd mcpb-dist && shasum -a 256 "$bundle" > "$bundle.sha256")
           cat "mcpb-dist/$bundle.sha256"
       - name: Upload bundle
         uses: actions/upload-artifact@v4
@@ -139,9 +170,12 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build, mcpb]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -150,6 +184,13 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/*.zip
+            dist/*.tar.gz
+            dist/*.mcpb
       - name: Extract release notes from CHANGELOG
         run: |
           version="${GITHUB_REF_NAME%.0}"
@@ -175,6 +216,7 @@ jobs:
   crates-io:
     name: Publish to crates.io
     needs: publish
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # Opt-in: add a CARGO_REGISTRY_TOKEN repository secret to publish on each tag.
     env:
@@ -198,7 +240,7 @@ jobs:
     needs: [mcpb, crates-io]
     # Opt-in: set the repository variable MCP_REGISTRY_PUBLISH to "true". The cargo
     # package entry needs this version on crates.io, so enable crates.io publishing too.
-    if: vars.MCP_REGISTRY_PUBLISH == 'true'
+    if: github.event_name == 'push' && vars.MCP_REGISTRY_PUBLISH == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

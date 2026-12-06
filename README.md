@@ -46,7 +46,8 @@ Set `SYS_PULSE_BIN` to use a binary that is not on `PATH`, and
 
 Each release from v0.8.1 on attaches `sys-pulse-mcp-<version>.mcpb`, an
 [MCP Bundle](https://github.com/modelcontextprotocol/mcpb) with binaries for
-Windows (x86_64), macOS, and Linux (x86_64). Open it with Claude Desktop to
+Windows (x86_64, which also runs on ARM64 under emulation), macOS (universal),
+and Linux (x86_64). Open it with Claude Desktop to
 install; it asks which folders the repository tools may inspect.
 
 ### From crates.io
@@ -64,11 +65,19 @@ Both put `sys-pulse-mcp` on `PATH` under `~/.cargo/bin`. Run
 
 ### Release archives
 
-Prebuilt binaries for Windows (x86_64), Linux (x86_64), and macOS (Apple
-silicon) are attached to each [GitHub Release](https://github.com/latentnull/sys-pulse-mcp/releases),
+Prebuilt binaries for Windows, Linux, and macOS on both x86_64 and ARM64
+(Apple silicon) are attached to each [GitHub Release](https://github.com/latentnull/sys-pulse-mcp/releases),
 with a `.sha256` checksum next to every archive. Extract the archive and point
 your MCP client (or `SYS_PULSE_BIN` in `.mcp.json`) at the `sys-pulse-mcp`
-binary inside.
+binary inside. (Releases before v0.8.1 cover x86_64 Windows and Linux and Apple
+silicon only.)
+
+Release archives and bundles carry GitHub build provenance attestations, so you
+can check that a download was built by this repository's release workflow:
+
+```sh
+gh attestation verify sys-pulse-mcp-v0.8.1-x86_64-unknown-linux-gnu.tar.gz --repo latentnull/sys-pulse-mcp
+```
 
 ### MCP Registry
 

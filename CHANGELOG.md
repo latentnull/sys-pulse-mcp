@@ -91,3 +91,8 @@
 - ci(release): build a cross-platform `.mcpb` MCP Bundle for Claude Desktop and attach it to each release with a checksum.
 - ci(release): add `server.json` and an opt-in MCP Registry publish job (GitHub OIDC, cosign-verified `mcp-publisher`).
 - test(manifests): `validate_skill.py` checks that plugin, bundle, and registry manifests match the `Cargo.toml` version and tool list.
+- ci(release): add Windows ARM64, Linux ARM64, and Intel macOS release targets; the MCP bundle ships a universal macOS binary.
+- ci(release): attach GitHub build provenance attestations to release archives and the MCP bundle (`gh attestation verify`).
+- ci(release): allow manual dry runs (`workflow_dispatch`) that build, smoke-test, and package every target without publishing.
+- ci(deps): add a `cargo-deny` job checking advisories, licenses, duplicate crates, and sources against `deny.toml`.
+- ci(deps): add Dependabot for Cargo and GitHub Actions updates, grouped weekly.
