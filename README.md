@@ -18,12 +18,17 @@ with Rust, [`rmcp`](https://crates.io/crates/rmcp), Tokio, and `sysinfo`.
 - Mounted disk usage and top-process inspection by CPU or resident memory.
 - Local TCP listening-port attribution to PIDs, process names, and command
   lines, with a graceful fallback when the operating system withholds details.
-- Optional NVIDIA GPU telemetry through NVML.
+- Optional NVIDIA GPU telemetry through NVML, and hardware temperature sensors.
+- "Which process has this file open?" lookups for Windows and Linux.
 - Allowlisted Git repository status, build-cache sizing, and unpushed commit
   counts.
 - Compact output options for verbose diagnostic tools.
 - Structured diagnosis and pre-push prompt workflows.
 - Stdio JSON-RPC is kept on stdout; diagnostic and sampler logs go to stderr.
+
+See [docs/examples.md](docs/examples.md) for example sessions: a port already in
+use, a file the build cannot overwrite, and a slow build traced to heat and
+antivirus.
 
 ## Install
 
@@ -135,12 +140,14 @@ MCP `outputSchema` describing their structured result (`src/schemas.rs`).
 | `system_overview` | `{}` | CPU count and usage, total/available RAM, OS details, host name, and uptime. |
 | `disk_usage` | `{}` | Mounted disks with filesystem, mount point, and total/available bytes. |
 | `repo_status` | `{"path":"relative/repo"}` | Canonical path, branch, dirty-file count, and latest commit summary. |
-| `top_processes` | `{"limit":10,"sort":"cpu","group_by_name":true,"compact":true}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. Each entry has per-core `cpu_usage_percent` and machine-wide `cpu_percent_of_machine`. `group_by_name` sums same-named processes. `compact` keeps the ranked list with only pid or process count, name, and the sort metric. |
+| `top_processes` | `{"limit":10,"sort":"cpu","group_by_name":true,"compact":true}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. Each entry has per-core `cpu_usage_percent`, machine-wide `cpu_percent_of_machine`, and `parent_pid`/`parent_name`. `group_by_name` sums same-named processes. `compact` keeps the ranked list with only pid or process count, name, and the sort metric. |
 | `port_check` | `{"ports":[80,443],"compact":true}` | Listening state, bound local addresses, and owning process for requested local TCP ports (IPv4 and IPv6). Omit `ports` to list every listener (up to 256). Secret-looking command-line values are masked. `compact` omits names, addresses, and command lines. |
 | `gpu_telemetry` | `{"compact":true}` | NVIDIA GPU name, VRAM, temperature, and utilization using NVML. `compact` returns a short per-device summary. |
 | `workspace_pulse` | `{"path":"relative/repo","extra_caches":["out"],"compact":true}` | Allowlisted Git status, unpushed count when an upstream is configured, and sizes of top-level build caches (`target`, `node_modules`, `.venv`, `dist`, `.next`, `build`, `__pycache__`, `.gradle`, `.turbo`, plus `extra_caches`). |
 | `network_io` | `{"window_ms":1000,"compact":true}` | Per-interface receive/transmit bytes per second over a 100–5000 ms window, plus totals since boot. Idle interfaces hidden unless `include_idle`. |
 | `disk_io` | `{"window_ms":1000,"compact":true}` | Per-disk read/write bytes per second over a 100–5000 ms window, plus totals since boot. |
+| `sensors` | `{"compact":true}` | Hardware temperature sensors, hottest first, with max and critical thresholds and a `normal`/`hot`/`critical` status. `compact` returns the count and hottest reading. |
+| `file_locks` | `{"path":"relative/file-or-folder"}` | Processes holding a file, or files beneath a folder, open: PID, name, and kind. Windows uses the Restart Manager; Linux scans `/proc`; other platforms return `FILE_LOCKS_UNSUPPORTED`. |
 
 `port_check` inspects local listening sockets and their owners; it does not
 probe remote hosts. At most 64 ports may be requested per call. If the operating
@@ -154,7 +161,9 @@ tool-level errors instead of failing the MCP protocol request.
 ahead of the configured upstream (or an explicit unconfigured status), and
 sizes for the default cache folders plus any validated `extra_caches` names. It
 only inspects those top-level directories and does not execute arbitrary shell
-commands or follow symlinks. `network_io` and `disk_io` sleep for the requested
+commands or follow symlinks. `file_locks` only reports holders: it never closes
+handles or stops processes, takes the same allowlisted relative paths as the
+repository tools, and skips symlinks when walking a folder. `network_io` and `disk_io` sleep for the requested
 window on the blocking pool, so they never stall other requests.
 
 ## MCP resources

@@ -31,6 +31,10 @@ sysinfo = "0.40"
 nvml-wrapper = "0.13"
 netstat2 = "0.11"
 
+# Restart Manager (the read-only "who holds this file" API) for the file_locks tool.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_RestartManager"] }
+
 # `cargo binstall sys-pulse-mcp` downloads the prebuilt release archive instead of compiling.
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"

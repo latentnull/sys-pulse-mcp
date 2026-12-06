@@ -4,7 +4,7 @@
   "display_name": "sys-pulse",
   "version": "0.8.0",
   "description": "Read-only local diagnostics: CPU, memory, disk, network, GPU, processes, ports, and Git repo health.",
-  "long_description": "sys-pulse lets Claude observe this machine without changing it. It reports CPU, memory, and swap usage, the busiest processes, which process owns a port, disk space and disk I/O, network throughput, NVIDIA GPU usage, and the state and build-cache size of Git repositories inside the folders you allow. Every tool is read-only; it runs no shell and opens no network connections.",
+  "long_description": "sys-pulse lets Claude observe this machine without changing it. It reports CPU, memory, and swap usage, the busiest processes, which process owns a port, disk space and disk I/O, network throughput, NVIDIA GPU usage, hardware temperatures, which process holds a file open, and the state and build-cache size of Git repositories inside the folders you allow. Every tool is read-only; it runs no shell and opens no network connections.",
   "author": {
     "name": "latentnull",
     "url": "https://github.com/latentnull"
@@ -17,7 +17,14 @@
   "documentation": "https://github.com/latentnull/sys-pulse-mcp#readme",
   "support": "https://github.com/latentnull/sys-pulse-mcp/issues",
   "license": "MIT OR Apache-2.0",
-  "keywords": ["diagnostics", "performance", "monitoring", "processes", "ports", "git"],
+  "keywords": [
+    "diagnostics",
+    "performance",
+    "monitoring",
+    "processes",
+    "ports",
+    "git"
+  ],
   "server": {
     "type": "binary",
     "entry_point": "server/linux/sys-pulse-mcp",
@@ -40,15 +47,50 @@
     }
   },
   "tools": [
-    { "name": "system_overview", "description": "CPU, RAM, OS, host name, and uptime snapshot." },
-    { "name": "top_processes", "description": "Busiest processes by CPU or memory, optionally grouped by name." },
-    { "name": "port_check", "description": "Which process listens on a TCP port, or every listening port." },
-    { "name": "gpu_telemetry", "description": "NVIDIA GPU name, VRAM, temperature, and utilization." },
-    { "name": "workspace_pulse", "description": "Git branch, dirty files, unpushed commits, and build-cache sizes." },
-    { "name": "disk_usage", "description": "Mounted disks with total and available space." },
-    { "name": "repo_status", "description": "Branch, dirty-file count, and latest commit of a repository." },
-    { "name": "network_io", "description": "Per-interface network throughput over a short window." },
-    { "name": "disk_io", "description": "Per-disk read and write throughput over a short window." }
+    {
+      "name": "system_overview",
+      "description": "CPU, RAM, OS, host name, and uptime snapshot."
+    },
+    {
+      "name": "top_processes",
+      "description": "Busiest processes by CPU or memory, optionally grouped by name."
+    },
+    {
+      "name": "port_check",
+      "description": "Which process listens on a TCP port, or every listening port."
+    },
+    {
+      "name": "gpu_telemetry",
+      "description": "NVIDIA GPU name, VRAM, temperature, and utilization."
+    },
+    {
+      "name": "workspace_pulse",
+      "description": "Git branch, dirty files, unpushed commits, and build-cache sizes."
+    },
+    {
+      "name": "disk_usage",
+      "description": "Mounted disks with total and available space."
+    },
+    {
+      "name": "repo_status",
+      "description": "Branch, dirty-file count, and latest commit of a repository."
+    },
+    {
+      "name": "network_io",
+      "description": "Per-interface network throughput over a short window."
+    },
+    {
+      "name": "disk_io",
+      "description": "Per-disk read and write throughput over a short window."
+    },
+    {
+      "name": "sensors",
+      "description": "Hardware temperatures with thresholds and a hot/critical status."
+    },
+    {
+      "name": "file_locks",
+      "description": "Which processes hold a file or folder open (Windows and Linux)."
+    }
   ],
   "tools_generated": false,
   "user_config": {
@@ -70,6 +112,10 @@
     }
   },
   "compatibility": {
-    "platforms": ["win32", "darwin", "linux"]
+    "platforms": [
+      "win32",
+      "darwin",
+      "linux"
+    ]
   }
 }

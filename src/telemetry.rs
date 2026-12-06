@@ -1,6 +1,7 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     net::IpAddr,
+    path::Path,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -11,8 +12,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sysinfo::{
-    Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, ProcessRefreshKind, ProcessesToUpdate, System,
-    UpdateKind,
+    Components, Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, ProcessRefreshKind,
+    ProcessesToUpdate, System, UpdateKind,
 };
 
 pub const DEFAULT_HISTORY_CAPACITY: usize = 150;
@@ -52,6 +53,8 @@ pub struct ProcessInfo {
     /// Percent of one logical CPU; can exceed 100 on multi-core machines.
     pub cpu_usage_percent: f32,
     pub memory_bytes: u64,
+    /// PID of the parent process, when the OS reports one.
+    pub parent_pid: Option<u32>,
 }
 
 /// All processes plus the logical CPU count used to normalize CPU usage.
@@ -72,6 +75,11 @@ pub trait TelemetryProvider: Send + Sync + 'static {
     fn network_io(&self, window: Duration) -> Result<Vec<Value>, String>;
     /// Per-disk read/write throughput measured over `window`.
     fn disk_io(&self, window: Duration) -> Result<Vec<Value>, String>;
+    /// Readable temperature sensors, hottest first. Empty when the OS exposes none.
+    fn sensors(&self) -> Result<Vec<Value>, String>;
+    /// Processes holding `target` (a file or folder) open. Returns
+    /// `file_locks::UNSUPPORTED_MESSAGE` as the error on unsupported platforms.
+    fn file_holders(&self, target: &Path) -> Result<Value, String>;
     fn sample(&self) -> Result<TelemetrySample, String>;
 }
 
@@ -162,6 +170,7 @@ impl TelemetryProvider for SystemTelemetryProvider {
                         name: process.name().to_string_lossy().into_owned(),
                         cpu_usage_percent: process.cpu_usage(),
                         memory_bytes: process.memory(),
+                        parent_pid: process.parent().map(|parent| parent.as_u32()),
                     })
                     .collect(),
             })
@@ -332,6 +341,33 @@ impl TelemetryProvider for SystemTelemetryProvider {
             .collect())
     }
 
+    fn sensors(&self) -> Result<Vec<Value>, String> {
+        let components =
+            Components::new_with_refreshed_list().map_err(|error| error.to_string())?;
+        let mut readings: Vec<Value> = (&components)
+            .into_iter()
+            .filter_map(|component| {
+                let temperature = component.temperature().filter(|value| value.is_finite())?;
+                let finite = |value: Option<f32>| value.filter(|value| value.is_finite());
+                Some(sensor_reading(
+                    component.label(),
+                    temperature,
+                    finite(component.max()),
+                    finite(component.critical()),
+                ))
+            })
+            .collect();
+        readings.sort_by(|left, right| {
+            let celsius = |value: &Value| value["temperature_celsius"].as_f64().unwrap_or(0.0);
+            celsius(right).total_cmp(&celsius(left))
+        });
+        Ok(readings)
+    }
+
+    fn file_holders(&self, target: &Path) -> Result<Value, String> {
+        crate::file_locks::find_holders(target)
+    }
+
     fn sample(&self) -> Result<TelemetrySample, String> {
         self.with_system(|system| {
             system.refresh_cpu_all();
@@ -383,18 +419,19 @@ impl TelemetryProvider for MockTelemetryProvider {
     }
 
     fn processes(&self) -> Result<ProcessSnapshot, String> {
-        let process = |pid, name: &str, cpu_usage_percent, memory_bytes| ProcessInfo {
+        let process = |pid, name: &str, cpu_usage_percent, memory_bytes, parent_pid| ProcessInfo {
             pid,
             name: name.to_owned(),
             cpu_usage_percent,
             memory_bytes,
+            parent_pid,
         };
         Ok(ProcessSnapshot {
             logical_cpus: 4,
             processes: vec![
-                process(7, "mock-worker", 12.5, 4096),
-                process(8, "mock-indexer", 25.0, 2048),
-                process(9, "mock-worker", 2.5, 1024),
+                process(7, "mock-worker", 12.5, 4096, None),
+                process(8, "mock-indexer", 25.0, 2048, Some(7)),
+                process(9, "mock-worker", 2.5, 1024, Some(7)),
             ],
         })
     }
@@ -466,6 +503,26 @@ impl TelemetryProvider for MockTelemetryProvider {
             "total_read_bytes": 10_000_000u64,
             "total_written_bytes": 5_000_000u64,
         })])
+    }
+
+    fn sensors(&self) -> Result<Vec<Value>, String> {
+        Ok(vec![
+            sensor_reading("Mock CPU Package", 92.0, Some(95.0), Some(100.0)),
+            sensor_reading("Mock NVMe", 41.5, None, Some(84.75)),
+        ])
+    }
+
+    fn file_holders(&self, _target: &Path) -> Result<Value, String> {
+        Ok(json!({
+            "holders": [{
+                "pid": 7,
+                "name": "mock-worker",
+                "kind": "open_file",
+                "service_name": null,
+            }],
+            "files_checked": 1,
+            "truncated": false,
+        }))
     }
 
     fn sample(&self) -> Result<TelemetrySample, String> {
@@ -596,8 +653,42 @@ impl SampleHistory {
 struct RankedEntry {
     name: String,
     pids: Vec<u32>,
+    parent_pid: Option<u32>,
     cpu_usage_percent: f64,
     memory_bytes: u64,
+}
+
+/// Degrees within which a reading counts as "hot" below its critical threshold.
+const HOT_MARGIN_CELSIUS: f64 = 10.0;
+/// "Hot" threshold for sensors that report no critical temperature.
+const DEFAULT_HOT_CELSIUS: f64 = 90.0;
+
+/// One temperature reading with a normal, hot, or critical status.
+pub fn sensor_reading(
+    label: &str,
+    temperature: f32,
+    max: Option<f32>,
+    critical: Option<f32>,
+) -> Value {
+    let celsius = round1(f64::from(temperature));
+    let critical = critical.map(|value| round1(f64::from(value)));
+    let status = match critical {
+        Some(limit) if celsius >= limit => "critical",
+        Some(limit) if celsius >= limit - HOT_MARGIN_CELSIUS => "hot",
+        None if celsius >= DEFAULT_HOT_CELSIUS => "hot",
+        _ => "normal",
+    };
+    json!({
+        "label": label,
+        "temperature_celsius": celsius,
+        "max_celsius": max.map(|value| round1(f64::from(value))),
+        "critical_celsius": critical,
+        "status": status,
+    })
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
 }
 
 /// Rank processes by CPU or memory and add machine-normalized CPU usage. With
@@ -609,6 +700,11 @@ pub fn rank_processes(
     group_by_name: bool,
 ) -> Vec<Value> {
     let logical_cpus = snapshot.logical_cpus.max(1) as f64;
+    let names_by_pid: HashMap<u32, &str> = snapshot
+        .processes
+        .iter()
+        .map(|process| (process.pid, process.name.as_str()))
+        .collect();
     let mut entries: Vec<RankedEntry> = if group_by_name {
         let mut groups = BTreeMap::<&str, RankedEntry>::new();
         for process in &snapshot.processes {
@@ -617,6 +713,7 @@ pub fn rank_processes(
                 .or_insert_with(|| RankedEntry {
                     name: process.name.clone(),
                     pids: Vec::new(),
+                    parent_pid: None,
                     cpu_usage_percent: 0.0,
                     memory_bytes: 0,
                 });
@@ -632,6 +729,7 @@ pub fn rank_processes(
             .map(|process| RankedEntry {
                 name: process.name.clone(),
                 pids: vec![process.pid],
+                parent_pid: process.parent_pid,
                 cpu_usage_percent: f64::from(process.cpu_usage_percent),
                 memory_bytes: process.memory_bytes,
             })
@@ -659,6 +757,12 @@ pub fn rank_processes(
                 value["pids"] = json!(entry.pids);
             } else {
                 value["pid"] = json!(entry.pids[0]);
+                value["parent_pid"] = json!(entry.parent_pid);
+                value["parent_name"] = json!(
+                    entry
+                        .parent_pid
+                        .and_then(|parent| names_by_pid.get(&parent).copied())
+                );
             }
             value
         })
@@ -797,7 +901,7 @@ pub async fn run_sampler(
 mod tests {
     use super::{
         ProcessInfo, ProcessSnapshot, ProcessSort, SampleHistory, TelemetrySample, rank_processes,
-        redact_command_line,
+        redact_command_line, sensor_reading,
     };
 
     fn sample(timestamp: u64, cpu: f64, memory: u64) -> TelemetrySample {
@@ -870,18 +974,19 @@ mod tests {
     }
 
     fn snapshot() -> ProcessSnapshot {
-        let process = |pid, name: &str, cpu_usage_percent, memory_bytes| ProcessInfo {
+        let process = |pid, name: &str, cpu_usage_percent, memory_bytes, parent_pid| ProcessInfo {
             pid,
             name: name.to_owned(),
             cpu_usage_percent,
             memory_bytes,
+            parent_pid,
         };
         ProcessSnapshot {
             logical_cpus: 8,
             processes: vec![
-                process(1, "idle", 0.0, 10),
-                process(2, "compiler", 400.0, 30),
-                process(3, "browser", 80.0, 90),
+                process(1, "idle", 0.0, 10, None),
+                process(2, "compiler", 400.0, 30, Some(1)),
+                process(3, "browser", 80.0, 90, Some(42)),
             ],
         }
     }
@@ -893,7 +998,25 @@ mod tests {
         assert_eq!(ranked[0]["name"], "compiler");
         assert_eq!(ranked[0]["cpu_usage_percent"], 400.0);
         assert_eq!(ranked[0]["cpu_percent_of_machine"], 50.0);
+        assert_eq!(ranked[0]["parent_pid"], 1);
+        assert_eq!(ranked[0]["parent_name"], "idle");
         assert_eq!(ranked[1]["name"], "browser");
+        // A parent that has already exited keeps its PID but has no name.
+        assert_eq!(ranked[1]["parent_pid"], 42);
+        assert!(ranked[1]["parent_name"].is_null());
+    }
+
+    #[test]
+    fn sensor_status_uses_critical_threshold_or_default() {
+        let reading = sensor_reading("cpu", 92.04, Some(95.0), Some(100.0));
+        assert_eq!(reading["temperature_celsius"], 92.0);
+        assert_eq!(reading["status"], "hot");
+        assert_eq!(
+            sensor_reading("cpu", 101.0, None, Some(100.0))["status"],
+            "critical"
+        );
+        assert_eq!(sensor_reading("nvme", 45.0, None, None)["status"], "normal");
+        assert_eq!(sensor_reading("gpu", 91.0, None, None)["status"], "hot");
     }
 
     #[test]
@@ -904,6 +1027,7 @@ mod tests {
             name: "browser".to_owned(),
             cpu_usage_percent: 40.0,
             memory_bytes: 60,
+            parent_pid: Some(3),
         });
         let ranked = rank_processes(&grouped, 10, ProcessSort::Memory, true);
         assert_eq!(ranked[0]["name"], "browser");

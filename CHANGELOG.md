@@ -96,3 +96,8 @@
 - ci(release): allow manual dry runs (`workflow_dispatch`) that build, smoke-test, and package every target without publishing.
 - ci(deps): add a `cargo-deny` job checking advisories, licenses, duplicate crates, and sources against `deny.toml`.
 - ci(deps): add Dependabot for Cargo and GitHub Actions updates, grouped weekly.
+- feat(diagnostics): add `sensors` for hardware temperatures, hottest first, with max and critical thresholds and a normal/hot/critical status (`SENSORS_UNAVAILABLE` when the OS exposes none).
+- feat(diagnostics): add `file_locks` to find which processes hold a file or folder open, via the Windows Restart Manager or Linux `/proc` (`FILE_LOCKS_UNSUPPORTED` elsewhere); paths go through the allowed-base check.
+- feat(processes): full `top_processes` entries include `parent_pid` and `parent_name` to tie helper processes to their app.
+- docs(skill): add "file is in use" and overheating workflows, parent-process hints, new error codes, and trigger evals.
+- docs(examples): add `docs/examples.md` walking through port, file-lock, and slow-build sessions.

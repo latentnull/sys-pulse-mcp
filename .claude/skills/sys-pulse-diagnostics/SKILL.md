@@ -1,6 +1,6 @@
 ---
 name: sys-pulse-diagnostics
-description: Diagnose the local machine and local Git repos with the read-only sys-pulse MCP server (CPU, memory, swap, disk space and disk I/O, network throughput, processes, listening ports, NVIDIA GPU, repo and build-cache status). Use when the user asks why their computer, build, or app is slow or hanging, what is eating CPU, RAM, disk, network, or VRAM, what process is using or holding a port (for example "port 3000 already in use") or which ports are open, how much space build caches like target or node_modules take, or whether a repo is clean and ready to push. Do not use for remote hosts or URLs, cloud or container metrics, killing or changing processes, freeing disk space, or running git commands that modify a repo; these tools only observe.
+description: Diagnose the local machine and local Git repos with the read-only sys-pulse MCP server (CPU, memory, swap, disk space and disk I/O, network throughput, temperatures, processes, listening ports, file locks, NVIDIA GPU, repo and build-cache status). Use when the user asks why their computer, build, or app is slow, hanging, or overheating, what is eating CPU, RAM, disk, network, or VRAM, what process is using or holding a port (for example "port 3000 already in use") or which ports are open, which process has a file or folder open ("file is in use", "cannot delete"), how much space build caches like target or node_modules take, or whether a repo is clean and ready to push. Do not use for remote hosts or URLs, cloud or container metrics, killing or changing processes, freeing disk space, or running git commands that modify a repo; these tools only observe.
 ---
 
 # sys-pulse diagnostics
@@ -15,7 +15,7 @@ themselves come from the server; do not restate them to the user.
   "delete `target/`", recommend it and let the user decide; do not run it via shell
   unless they ask.
 - **Start compact.** Pass `"compact": true` to `top_processes`, `port_check`,
-  `gpu_telemetry`, `workspace_pulse`, `network_io`, and `disk_io` first. Re-call without it only when you need
+  `gpu_telemetry`, `workspace_pulse`, `network_io`, `disk_io`, and `sensors` first. Re-call without it only when you need
   the omitted detail (both CPU figures, command lines, per-cache sizes, VRAM numbers).
 - **One snapshot is not a trend.** A single CPU reading can be a spike. For "it has been
   slow for a while", read the `sys://telemetry/trends` resource and look at `summary`
@@ -33,7 +33,7 @@ themselves come from the server; do not restate them to the user.
 
 ## Repository paths
 
-`repo_status`, `workspace_pulse`, the `pre_push_check` prompt, and the
+`repo_status`, `workspace_pulse`, `file_locks`, the `pre_push_check` prompt, and the
 `sys://repositories/{path}` resource take a path **relative to an allowed base
 directory** configured on the server (`--allow-dir` / `SYS_PULSE_ALLOWED_BASES`).
 
@@ -60,7 +60,13 @@ directory** configured on the server (`--allow-dir` / `SYS_PULSE_ALLOWED_BASES`)
    swapping) and `network_io` (downloads, sync clients). Both block for `window_ms`
    (default 1000). `disk_usage` covers low free space.
 5. Only if the workload is GPU-bound (ML training, games, rendering): `gpu_telemetry`.
-6. Report the top two or three suspects with numbers, plus the next check the user can
+6. If load is high but throughput is low, or a laptop slows down after a few minutes
+   of work, `sensors` (compact) checks for thermal throttling: `status: "hot"` or
+   `"critical"` on a CPU sensor is the signal.
+7. To see which app a busy helper belongs to (for example many `node` or `python`
+   processes), call `top_processes` without `compact`; each entry has `parent_pid`
+   and `parent_name`.
+8. Report the top two or three suspects with numbers, plus the next check the user can
    run. The `diagnose_bottleneck` prompt packages this same flow if the client
    surfaces prompts.
 
@@ -98,6 +104,25 @@ directory** configured on the server (`--allow-dir` / `SYS_PULSE_ALLOWED_BASES`)
    `["out", "coverage"]`) for others. It does not scan the whole drive, so don't
    present it as a full breakdown.
 
+### "File is in use" / "cannot delete or overwrite"
+
+1. `file_locks` with the file or folder path relative to an allowed base (same rules
+   as repository paths). A folder checks the files beneath it (up to 1024 on Windows).
+2. Each holder has `pid`, `name`, and `kind`. On Linux, `working_directory` means a
+   shell or tool is sitting inside the folder, which blocks deleting it.
+3. `holder_count: 0` means nothing holds it open right now; the problem is more likely
+   permissions, a read-only attribute, or antivirus scanning.
+4. On Linux, `inaccessible_process_count` above 0 means other users' processes were
+   not visible; say an elevated shell could show more.
+5. Recommend closing the app or ending the PID; never do it yourself.
+6. `FILE_LOCKS_UNSUPPORTED` (macOS): suggest `lsof <path>` for the user to run.
+
+### "Is it overheating?"
+
+`sensors` (compact first) lists temperatures hottest first with a `status`. Quote the
+hottest reading and its critical threshold. `SENSORS_UNAVAILABLE` is common on
+Windows without administrator rights and in VMs; say so and do not retry.
+
 ### GPU questions
 
 `gpu_telemetry` needs an NVIDIA GPU with drivers. On `GPU_TELEMETRY_UNAVAILABLE`,
@@ -110,7 +135,8 @@ Tool errors come back as structured results with `error_code` and `message`. Qui
 rules:
 
 - `INVALID_*` or `PATH_NOT_ALLOWED`: fix the argument and retry **once**.
-- `GPU_TELEMETRY_UNAVAILABLE`, `GIT_UNAVAILABLE`, `NOT_A_GIT_REPOSITORY`: don't retry;
+- `GPU_TELEMETRY_UNAVAILABLE`, `SENSORS_UNAVAILABLE`, `FILE_LOCKS_UNSUPPORTED`,
+  `GIT_UNAVAILABLE`, `NOT_A_GIT_REPOSITORY`: don't retry;
   tell the user what's missing.
 - Any `*_FAILED`: report the message and carry on with the other tools.
 

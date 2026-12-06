@@ -97,6 +97,8 @@ pub fn top_processes() -> Arc<JsonObject> {
                     "cpu_usage_percent": typed(NUMBER),
                     "cpu_percent_of_machine": typed(NUMBER),
                     "memory_bytes": typed(INTEGER),
+                    "parent_pid": nullable(INTEGER),
+                    "parent_name": nullable("string"),
                 }),
                 &["name"],
             ),
@@ -252,6 +254,60 @@ pub fn disk_io() -> Arc<JsonObject> {
     )
 }
 
+pub fn sensors() -> Arc<JsonObject> {
+    let reading = json!({
+        "type": ["object", "null"],
+        "properties": {
+            "label": typed("string"),
+            "temperature_celsius": typed(NUMBER),
+            "max_celsius": nullable(NUMBER),
+            "critical_celsius": nullable(NUMBER),
+            "status": { "type": "string", "enum": ["normal", "hot", "critical"] },
+        },
+    });
+    object(
+        json!({
+            "sensor_count": typed(INTEGER),
+            "hottest": reading,
+            "sensors": array_of(
+                json!({
+                    "label": typed("string"),
+                    "temperature_celsius": typed(NUMBER),
+                    "max_celsius": nullable(NUMBER),
+                    "critical_celsius": nullable(NUMBER),
+                    "status": { "type": "string", "enum": ["normal", "hot", "critical"] },
+                }),
+                &["label", "temperature_celsius", "status"],
+            ),
+        }),
+        &["sensor_count", "hottest"],
+    )
+}
+
+pub fn file_locks() -> Arc<JsonObject> {
+    object(
+        json!({
+            "path": typed("string"),
+            "holder_count": typed(INTEGER),
+            "truncated": typed("boolean"),
+            "files_checked": typed(INTEGER),
+            "inaccessible_process_count": typed(INTEGER),
+            "holders": array_of(
+                json!({
+                    "pid": typed(INTEGER),
+                    "name": typed("string"),
+                    "kind": typed("string"),
+                    "service_name": nullable("string"),
+                    "open_file_count": typed(INTEGER),
+                    "working_directory_inside": typed("boolean"),
+                }),
+                &["pid", "name", "kind"],
+            ),
+        }),
+        &["path", "holder_count", "holders", "truncated"],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -266,6 +322,8 @@ mod tests {
             super::workspace_pulse(),
             super::network_io(),
             super::disk_io(),
+            super::sensors(),
+            super::file_locks(),
         ] {
             assert_eq!(schema["type"], "object");
             let properties = schema["properties"].as_object().expect("properties");

@@ -12,7 +12,10 @@
       "How much VRAM is my training run using?",
       "Is memory usage creeping up over time on this box?",
       "Which ports are open on my machine and is anything exposed to the network?",
-      "Is something hogging my disk or network right now?"
+      "Is something hogging my disk or network right now?",
+      "I can't delete the dist folder, Windows says it's open in another program. What has it open?",
+      "cargo build fails because it can't overwrite target/debug/app.exe. Which process is holding it?",
+      "My laptop fans are screaming and everything got slow, is the CPU overheating?"
     ],
     "should_not_trigger": [
       "Kill the process on port 3000.",

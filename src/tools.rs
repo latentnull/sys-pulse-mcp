@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    schemas,
+    file_locks, schemas,
     telemetry::{ProcessSort, SampleHistory, TelemetryProvider, rank_processes},
 };
 
@@ -142,6 +142,20 @@ pub struct DiskIoInput {
     pub window_ms: Option<u64>,
     /// Return only machine-wide read and write totals.
     pub compact: Option<bool>,
+}
+
+/// Input for reading hardware temperature sensors.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SensorsInput {
+    /// Return only the sensor count and the hottest reading.
+    pub compact: Option<bool>,
+}
+
+/// Input for finding processes that hold a file or folder open.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileLocksInput {
+    /// File or folder relative to an allowed base, for example "my-app/target/release/app.exe".
+    pub path: String,
 }
 
 /// Read-only system inspection tools exposed over MCP.
@@ -458,6 +472,64 @@ impl SysPulseServer {
             })),
         }
     }
+
+    /// Read hardware temperature sensors with thresholds and a status.
+    #[tool(
+        description = "Read hardware temperature sensors (CPU package and cores, NVMe drives, chipset, and others the OS exposes), hottest first, with each sensor's maximum and critical thresholds and a status of normal, hot, or critical. Use when a machine is slow under sustained load and thermal throttling is possible, or for 'is my laptop overheating'. Returns SENSORS_UNAVAILABLE when the OS exposes no readable sensors (common on Windows without administrator rights and in VMs); do not retry. compact=true returns only the count and hottest reading.",
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::sensors()
+    )]
+    async fn sensors(&self, Parameters(input): Parameters<SensorsInput>) -> CallToolResult {
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.sensors()).await {
+            Ok(readings) if readings.is_empty() => CallToolResult::structured_error(json!({
+                "error_code": "SENSORS_UNAVAILABLE",
+                "message": "The operating system exposes no readable temperature sensors. \
+                            On Windows this usually needs administrator rights; virtual \
+                            machines rarely expose sensors. Do not retry.",
+            })),
+            Ok(readings) => {
+                CallToolResult::structured(sensors_result(readings, input.compact.unwrap_or(false)))
+            }
+            Err(message) => CallToolResult::structured_error(json!({
+                "error_code": "SENSORS_UNAVAILABLE",
+                "message": message,
+            })),
+        }
+    }
+
+    /// Find processes that hold a file, or files beneath a folder, open.
+    #[tool(
+        description = "Find which local processes hold a file, or files beneath a folder, open: PID, name, and kind (open_file, working_directory, or a Windows application type such as main_window, console, or service). Use for 'file is in use', 'cannot delete or overwrite', 'the build cannot replace the .exe', or 'what is locking this folder'. path is relative to an allowed base (see sys://config/allowed-bases). Folders are checked up to 1024 files on Windows. Works on Windows (Restart Manager) and Linux (/proc; other users' processes need elevated permissions); returns FILE_LOCKS_UNSUPPORTED elsewhere. Only reports; never closes handles or stops processes.",
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::file_locks()
+    )]
+    async fn file_locks(&self, Parameters(input): Parameters<FileLocksInput>) -> CallToolResult {
+        let bases = self.allowed_bases.clone();
+        let target = match resolve_allowed_path(&input.path, &bases, false) {
+            Ok(target) => target,
+            Err(error) => {
+                return CallToolResult::structured_error(json!({
+                    "error_code": error.code,
+                    "message": error.message,
+                }));
+            }
+        };
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.file_holders(&target)).await {
+            Ok(report) => CallToolResult::structured(file_locks_result(&input.path, report)),
+            Err(message) if message == file_locks::UNSUPPORTED_MESSAGE => {
+                CallToolResult::structured_error(json!({
+                    "error_code": "FILE_LOCKS_UNSUPPORTED",
+                    "message": message,
+                }))
+            }
+            Err(message) => CallToolResult::structured_error(json!({
+                "error_code": "FILE_LOCKS_INSPECTION_FAILED",
+                "message": message,
+            })),
+        }
+    }
 }
 
 #[prompt_router]
@@ -540,14 +612,16 @@ impl ServerHandler for SysPulseServer {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(
-            "Read-only local diagnostics: CPU, memory, disk, process, listening-port, and NVIDIA \
-             GPU telemetry plus allowlisted Git repository status. Nothing here modifies the \
-             system or contacts remote hosts. Repository tools take a path relative to an \
-             allowed base; read sys://config/allowed-bases if unsure, and use \".\" for a base \
+            "Read-only local diagnostics: CPU, memory, disk, process, listening-port, \
+             temperature, and NVIDIA GPU telemetry, file-lock owners, plus allowlisted Git \
+             repository status. Nothing here modifies the system or contacts remote hosts. \
+             Repository tools and file_locks take a path relative to an allowed base; read \
+             sys://config/allowed-bases if unsure, and use \".\" for a base \
              that is itself the repository. For sustained slowness read sys://telemetry/trends \
              rather than sampling system_overview repeatedly; use network_io and disk_io when \
-             slowness may be I/O-bound. Prefer compact=true on top_processes, port_check, \
-             gpu_telemetry, workspace_pulse, network_io, and disk_io.",
+             slowness may be I/O-bound and sensors when it may be thermal; use file_locks for \
+             'file in use' errors. Prefer compact=true on top_processes, port_check, \
+             gpu_telemetry, workspace_pulse, network_io, disk_io, and sensors.",
         )
     }
 
@@ -687,6 +761,28 @@ where
             format!("Background repository task failed: {error}"),
         )
     })?
+}
+
+fn sensors_result(readings: Vec<Value>, compact: bool) -> Value {
+    let hottest = readings.first().cloned().unwrap_or(Value::Null);
+    if compact {
+        return json!({
+            "sensor_count": readings.len(),
+            "hottest": hottest,
+        });
+    }
+    json!({
+        "sensor_count": readings.len(),
+        "hottest": hottest,
+        "sensors": readings,
+    })
+}
+
+fn file_locks_result(requested_path: &str, mut report: Value) -> Value {
+    let holder_count = report["holders"].as_array().map_or(0, Vec::len);
+    report["path"] = json!(requested_path);
+    report["holder_count"] = json!(holder_count);
+    report
 }
 
 fn gpu_unavailable_result(message: String) -> CallToolResult {
@@ -1064,6 +1160,16 @@ fn inspect_repo_at(repository: &Path) -> Result<Value, RepoStatusError> {
 }
 
 fn resolve_repo_path(requested_path: &str, bases: &[PathBuf]) -> Result<PathBuf, RepoStatusError> {
+    resolve_allowed_path(requested_path, bases, true)
+}
+
+/// Resolve a relative path beneath an allowed base. `require_dir` limits matches to
+/// directories (repositories); otherwise any existing file or directory matches.
+fn resolve_allowed_path(
+    requested_path: &str,
+    bases: &[PathBuf],
+    require_dir: bool,
+) -> Result<PathBuf, RepoStatusError> {
     let path = Path::new(requested_path);
     let traverses_parent = path.components().any(|component| {
         matches!(
@@ -1083,7 +1189,12 @@ fn resolve_repo_path(requested_path: &str, bases: &[PathBuf]) -> Result<PathBuf,
             Ok(candidate) => candidate,
             Err(_) => continue,
         };
-        if candidate.starts_with(base) && candidate.is_dir() {
+        let kind_matches = if require_dir {
+            candidate.is_dir()
+        } else {
+            candidate.is_dir() || candidate.is_file()
+        };
+        if candidate.starts_with(base) && kind_matches {
             return Ok(candidate);
         }
     }
@@ -1097,10 +1208,15 @@ fn resolve_repo_path(requested_path: &str, bases: &[PathBuf]) -> Result<PathBuf,
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let kind = if require_dir {
+        "directory"
+    } else {
+        "file or directory"
+    };
     Err(RepoStatusError::new(
         "PATH_NOT_ALLOWED",
         format!(
-            "The path does not resolve to an existing directory beneath an allowed base. \
+            "The path does not resolve to an existing {kind} beneath an allowed base. \
              Allowed bases: {base_names}. Read {ALLOWED_BASES_URI} for their full paths."
         ),
     ))
@@ -1632,10 +1748,60 @@ mod tests {
         assert!(names.contains(&"out".to_owned()));
     }
 
+    #[tokio::test]
+    async fn sensors_rank_hottest_first_and_compact_drops_the_list() {
+        let full = mock_server()
+            .sensors(Parameters(super::SensorsInput { compact: None }))
+            .await
+            .structured_content
+            .expect("structured result");
+        assert_eq!(full["sensor_count"], 2);
+        assert_eq!(full["hottest"]["label"], "Mock CPU Package");
+        assert_eq!(full["hottest"]["status"], "hot");
+        assert_eq!(full["sensors"][1]["critical_celsius"], 84.8);
+
+        let compact = mock_server()
+            .sensors(Parameters(super::SensorsInput {
+                compact: Some(true),
+            }))
+            .await
+            .structured_content
+            .expect("structured result");
+        assert!(compact.get("sensors").is_none());
+        assert_eq!(compact["hottest"]["temperature_celsius"], 92.0);
+    }
+
+    #[tokio::test]
+    async fn file_locks_resolves_files_beneath_allowed_bases_only() {
+        let result = mock_server()
+            .file_locks(Parameters(super::FileLocksInput {
+                path: "Cargo.toml".to_owned(),
+            }))
+            .await;
+        let content = result.structured_content.expect("structured result");
+        assert_eq!(content["path"], "Cargo.toml");
+        assert_eq!(content["holder_count"], 1);
+        assert_eq!(content["holders"][0]["name"], "mock-worker");
+
+        for (path, code) in [
+            ("../outside.txt", "INVALID_PATH"),
+            ("missing-file.txt", "PATH_NOT_ALLOWED"),
+        ] {
+            let error = mock_server()
+                .file_locks(Parameters(super::FileLocksInput {
+                    path: path.to_owned(),
+                }))
+                .await;
+            assert_eq!(error.is_error, Some(true));
+            let content = error.structured_content.expect("structured error");
+            assert_eq!(content["error_code"], code, "{path}");
+        }
+    }
+
     #[test]
     fn every_tool_advertises_an_object_output_schema() {
         let tools = mock_server().tool_router.list_all();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 11);
         for tool in tools {
             let schema = tool.output_schema.expect("output schema");
             assert_eq!(schema["type"], "object", "{}", tool.name);

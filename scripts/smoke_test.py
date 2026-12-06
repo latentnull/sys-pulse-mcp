@@ -28,6 +28,8 @@ EXPECTED_TOOLS = {
     "workspace_pulse",
     "network_io",
     "disk_io",
+    "sensors",
+    "file_locks",
 }
 EXPECTED_RESOURCES = {
     "sys://telemetry/snapshot",
@@ -287,6 +289,29 @@ def main() -> int:
         )
         call("disk_usage", {})
         call("gpu_telemetry", {"compact": True})
+
+        # CI runners and VMs often expose no sensors, so either outcome is valid.
+        sensors = call("sensors", {"compact": True})
+        sensor_data = sensors.get("structuredContent") or {}
+        check(
+            "sensors returns readings or SENSORS_UNAVAILABLE",
+            ("sensor_count" in sensor_data and not sensors.get("isError"))
+            or sensor_data.get("error_code") == "SENSORS_UNAVAILABLE",
+            str(sensor_data)[:300],
+        )
+        locks = call("file_locks", {"path": "Cargo.toml"})
+        lock_data = locks.get("structuredContent") or {}
+        check(
+            "file_locks inspects a file beneath the allowed base",
+            ("holders" in lock_data and not locks.get("isError"))
+            or (sys.platform == "darwin" and lock_data.get("error_code") == "FILE_LOCKS_UNSUPPORTED"),
+            str(lock_data)[:300],
+        )
+        outside_lock = client.call_tool("file_locks", {"path": "../outside.txt"})
+        check(
+            "file_locks rejects paths outside the allowed bases",
+            (outside_lock.get("structuredContent") or {}).get("error_code") == "INVALID_PATH",
+        )
 
         bad_ports = client.call_tool("port_check", {"ports": []})
         check(

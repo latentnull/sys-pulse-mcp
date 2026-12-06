@@ -1,3 +1,4 @@
+mod file_locks;
 mod schemas;
 mod telemetry;
 mod tools;
