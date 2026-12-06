@@ -15,6 +15,23 @@ use sysinfo::{
 };
 
 pub const DEFAULT_HISTORY_CAPACITY: usize = 150;
+/// Gap between the two CPU refreshes needed to compute usage deltas.
+const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(200);
+const REDACTED: &str = "***";
+const SECRET_NAME_HINTS: [&str; 12] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "apikey",
+    "api-key",
+    "api_key",
+    "auth",
+    "credential",
+    "cookie",
+    "session",
+];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -24,10 +41,27 @@ pub enum ProcessSort {
     Memory,
 }
 
+/// One process as reported by the host, before ranking or grouping.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    /// Percent of one logical CPU; can exceed 100 on multi-core machines.
+    pub cpu_usage_percent: f32,
+    pub memory_bytes: u64,
+}
+
+/// All processes plus the logical CPU count used to normalize CPU usage.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessSnapshot {
+    pub logical_cpus: usize,
+    pub processes: Vec<ProcessInfo>,
+}
+
 pub trait TelemetryProvider: Send + Sync + 'static {
     fn system_overview(&self) -> Result<Value, String>;
     fn disk_usage(&self) -> Result<Value, String>;
-    fn top_processes(&self, limit: usize, sort: ProcessSort) -> Result<Vec<Value>, String>;
+    fn processes(&self) -> Result<ProcessSnapshot, String>;
     fn gpu_telemetry(&self) -> Result<Vec<Value>, String>;
     fn port_owners(&self, ports: &[u16]) -> Result<Vec<Value>, String>;
     fn sample(&self) -> Result<TelemetrySample, String>;
@@ -58,9 +92,13 @@ impl SystemTelemetryProvider {
 
 impl TelemetryProvider for SystemTelemetryProvider {
     fn system_overview(&self) -> Result<Value, String> {
+        // Release the lock while waiting so the sampler and other tools are not blocked.
         self.with_system(|system| {
             system.refresh_cpu_all();
-            std::thread::sleep(Duration::from_millis(200));
+            Ok(())
+        })?;
+        std::thread::sleep(CPU_SAMPLE_WINDOW.max(MINIMUM_CPU_UPDATE_INTERVAL));
+        self.with_system(|system| {
             system.refresh_cpu_all();
             system.refresh_memory();
             Ok(json!({
@@ -94,38 +132,31 @@ impl TelemetryProvider for SystemTelemetryProvider {
         Ok(json!({ "disks": entries }))
     }
 
-    fn top_processes(&self, limit: usize, sort: ProcessSort) -> Result<Vec<Value>, String> {
+    fn processes(&self) -> Result<ProcessSnapshot, String> {
+        let refresh = ProcessRefreshKind::nothing().with_cpu().with_memory();
         self.with_system(|system| {
-            let refresh = ProcessRefreshKind::nothing().with_cpu().with_memory();
-            system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
-            std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
-            system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
-
-            let mut processes: Vec<Value> = system
-                .processes()
-                .iter()
-                .map(|(pid, process)| {
-                    json!({
-                        "pid": pid.as_u32(),
-                        "name": process.name().to_string_lossy(),
-                        "cpu_usage_percent": process.cpu_usage(),
-                        "memory_bytes": process.memory(),
-                    })
-                })
-                .collect();
-            match sort {
-                ProcessSort::Cpu => processes.sort_by(|left, right| {
-                    right["cpu_usage_percent"]
-                        .as_f64()
-                        .unwrap_or_default()
-                        .total_cmp(&left["cpu_usage_percent"].as_f64().unwrap_or_default())
-                }),
-                ProcessSort::Memory => processes.sort_by_key(|process| {
-                    std::cmp::Reverse(process["memory_bytes"].as_u64().unwrap_or_default())
-                }),
+            if system.cpus().is_empty() {
+                system.refresh_cpu_all();
             }
-            processes.truncate(limit);
-            Ok(processes)
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+            Ok(())
+        })?;
+        std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
+        self.with_system(|system| {
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+            Ok(ProcessSnapshot {
+                logical_cpus: system.cpus().len().max(1),
+                processes: system
+                    .processes()
+                    .iter()
+                    .map(|(pid, process)| ProcessInfo {
+                        pid: pid.as_u32(),
+                        name: process.name().to_string_lossy().into_owned(),
+                        cpu_usage_percent: process.cpu_usage(),
+                        memory_bytes: process.memory(),
+                    })
+                    .collect(),
+            })
         })
     }
 
@@ -200,10 +231,11 @@ impl TelemetryProvider for SystemTelemetryProvider {
                                 Some((_, process)) => json!({
                                     "pid": pid,
                                     "process_name": process.name().to_string_lossy(),
-                                    "command_line": process.cmd().iter()
-                                        .map(|part| part.to_string_lossy())
-                                        .collect::<Vec<_>>()
-                                        .join(" "),
+                                    "command_line": redact_command_line(
+                                        &process.cmd().iter()
+                                            .map(|part| part.to_string_lossy().into_owned())
+                                            .collect::<Vec<_>>(),
+                                    ),
                                     "attribution_status": "available",
                                 }),
                                 None => json!({
@@ -283,24 +315,21 @@ impl TelemetryProvider for MockTelemetryProvider {
         Ok(json!({ "disks": [] }))
     }
 
-    fn top_processes(&self, limit: usize, sort: ProcessSort) -> Result<Vec<Value>, String> {
-        let mut processes = vec![
-            json!({"pid": 7, "name": "mock-worker", "cpu_usage_percent": 12.5, "memory_bytes": 4096}),
-            json!({"pid": 8, "name": "mock-indexer", "cpu_usage_percent": 25.0, "memory_bytes": 2048}),
-        ];
-        match sort {
-            ProcessSort::Cpu => processes.sort_by(|left, right| {
-                right["cpu_usage_percent"]
-                    .as_f64()
-                    .unwrap_or_default()
-                    .total_cmp(&left["cpu_usage_percent"].as_f64().unwrap_or_default())
-            }),
-            ProcessSort::Memory => processes.sort_by_key(|process| {
-                std::cmp::Reverse(process["memory_bytes"].as_u64().unwrap_or_default())
-            }),
-        }
-        processes.truncate(limit);
-        Ok(processes)
+    fn processes(&self) -> Result<ProcessSnapshot, String> {
+        let process = |pid, name: &str, cpu_usage_percent, memory_bytes| ProcessInfo {
+            pid,
+            name: name.to_owned(),
+            cpu_usage_percent,
+            memory_bytes,
+        };
+        Ok(ProcessSnapshot {
+            logical_cpus: 4,
+            processes: vec![
+                process(7, "mock-worker", 12.5, 4096),
+                process(8, "mock-indexer", 25.0, 2048),
+                process(9, "mock-worker", 2.5, 1024),
+            ],
+        })
     }
 
     fn gpu_telemetry(&self) -> Result<Vec<Value>, String> {
@@ -454,6 +483,124 @@ impl SampleHistory {
     }
 }
 
+impl SampleHistory {
+    /// Rolling statistics without the raw sample array, for token-efficient snapshots.
+    pub fn trends_summary(&self) -> Value {
+        let mut trends = self.trends();
+        if let Some(trends) = trends.as_object_mut() {
+            trends.remove("samples");
+        }
+        trends
+    }
+}
+
+/// Rank processes by CPU or memory and add machine-normalized CPU usage.
+pub fn rank_processes(snapshot: &ProcessSnapshot, limit: usize, sort: ProcessSort) -> Vec<Value> {
+    let logical_cpus = snapshot.logical_cpus.max(1) as f64;
+    let mut ranked: Vec<&ProcessInfo> = snapshot.processes.iter().collect();
+    match sort {
+        ProcessSort::Cpu => {
+            ranked.sort_by(|left, right| right.cpu_usage_percent.total_cmp(&left.cpu_usage_percent))
+        }
+        ProcessSort::Memory => {
+            ranked.sort_by_key(|process| std::cmp::Reverse(process.memory_bytes))
+        }
+    }
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|process| {
+            let cpu = f64::from(process.cpu_usage_percent);
+            json!({
+                "pid": process.pid,
+                "name": process.name,
+                "cpu_usage_percent": round2(cpu),
+                "cpu_percent_of_machine": round2(cpu / logical_cpus),
+                "memory_bytes": process.memory_bytes,
+            })
+        })
+        .collect()
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn is_secret_name(name: &str) -> bool {
+    let name = name.trim_start_matches('-').to_ascii_lowercase();
+    !name.is_empty()
+        && (name.ends_with("key") || SECRET_NAME_HINTS.iter().any(|hint| name.contains(hint)))
+}
+
+/// Mask credentials embedded in a URL: `user:password@` and secret-looking query values.
+fn redact_url_credentials(value: &str) -> String {
+    let Some(scheme_end) = value.find("://") else {
+        return value.to_owned();
+    };
+    let authority_start = scheme_end + 3;
+    let authority_end = value[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(value.len(), |offset| authority_start + offset);
+    let authority = &value[authority_start..authority_end];
+    let authority = match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _)) => format!("{user}:{REDACTED}@{host}"),
+            None => authority.to_owned(),
+        },
+        None => authority.to_owned(),
+    };
+    let rest = &value[authority_end..];
+    let rest = match rest.split_once('?') {
+        Some((path, query)) => {
+            let (query, fragment) = match query.split_once('#') {
+                Some((query, fragment)) => (query, Some(fragment)),
+                None => (query, None),
+            };
+            let query = query
+                .split('&')
+                .map(|pair| match pair.split_once('=') {
+                    Some((key, _)) if is_secret_name(key) => format!("{key}={REDACTED}"),
+                    _ => pair.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            match fragment {
+                Some(fragment) => format!("{path}?{query}#{fragment}"),
+                None => format!("{path}?{query}"),
+            }
+        }
+        None => rest.to_owned(),
+    };
+    format!("{}{authority}{rest}", &value[..authority_start])
+}
+
+/// Join process arguments, masking values of secret-looking flags, `NAME=value` pairs,
+/// and URL credentials. Errs toward over-redaction.
+pub fn redact_command_line(args: &[String]) -> String {
+    let mut redacted = Vec::with_capacity(args.len());
+    let mut mask_next = false;
+    for arg in args {
+        if mask_next && !arg.starts_with('-') {
+            redacted.push(REDACTED.to_owned());
+            mask_next = false;
+            continue;
+        }
+        mask_next = false;
+        match arg.split_once('=') {
+            Some((name, _)) if !name.contains("://") && is_secret_name(name) => {
+                redacted.push(format!("{name}={REDACTED}"));
+            }
+            Some(_) => redacted.push(redact_url_credentials(arg)),
+            None if arg.starts_with('-') && is_secret_name(arg) => {
+                redacted.push(arg.clone());
+                mask_next = true;
+            }
+            None => redacted.push(redact_url_credentials(arg)),
+        }
+    }
+    redacted.join(" ")
+}
+
 fn memory_delta_mb_per_minute(samples: &VecDeque<TelemetrySample>) -> Option<f64> {
     let first = samples.front()?;
     let last = samples.back()?;
@@ -481,8 +628,13 @@ pub async fn run_sampler(
     );
     loop {
         ticker.tick().await;
-        let sample = match provider.sample() {
-            Ok(sample) => sample,
+        let sampling_provider = Arc::clone(&provider);
+        let sample = match tokio::task::spawn_blocking(move || sampling_provider.sample()).await {
+            Ok(Ok(sample)) => sample,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "Could not collect telemetry sample");
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(%error, "Could not collect telemetry sample");
                 continue;
@@ -500,7 +652,10 @@ pub async fn run_sampler(
 
 #[cfg(test)]
 mod tests {
-    use super::{SampleHistory, TelemetrySample};
+    use super::{
+        ProcessInfo, ProcessSnapshot, ProcessSort, SampleHistory, TelemetrySample, rank_processes,
+        redact_command_line,
+    };
 
     fn sample(timestamp: u64, cpu: f64, memory: u64) -> TelemetrySample {
         TelemetrySample {
@@ -556,6 +711,98 @@ mod tests {
         assert_eq!(
             history.trends()["summary"]["memory_used_bytes"]["delta_mb_per_minute"],
             serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn trends_summary_omits_raw_samples() {
+        let mut history = SampleHistory::new(4);
+        history.push(sample(1_000, 10.0, 100));
+        history.push(sample(2_000, 20.0, 200));
+
+        let summary = history.trends_summary();
+        assert!(summary.get("samples").is_none());
+        assert_eq!(summary["sample_count"], 2);
+        assert_eq!(summary["summary"]["cpu_usage_percent"]["max"], 20.0);
+    }
+
+    fn snapshot() -> ProcessSnapshot {
+        let process = |pid, name: &str, cpu_usage_percent, memory_bytes| ProcessInfo {
+            pid,
+            name: name.to_owned(),
+            cpu_usage_percent,
+            memory_bytes,
+        };
+        ProcessSnapshot {
+            logical_cpus: 8,
+            processes: vec![
+                process(1, "idle", 0.0, 10),
+                process(2, "compiler", 400.0, 30),
+                process(3, "browser", 80.0, 90),
+            ],
+        }
+    }
+
+    #[test]
+    fn ranks_by_cpu_with_machine_normalized_usage() {
+        let ranked = rank_processes(&snapshot(), 2, ProcessSort::Cpu);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0]["name"], "compiler");
+        assert_eq!(ranked[0]["cpu_usage_percent"], 400.0);
+        assert_eq!(ranked[0]["cpu_percent_of_machine"], 50.0);
+        assert_eq!(ranked[1]["name"], "browser");
+    }
+
+    #[test]
+    fn ranks_by_memory() {
+        let ranked = rank_processes(&snapshot(), 10, ProcessSort::Memory);
+        let names: Vec<_> = ranked.iter().map(|entry| entry["name"].clone()).collect();
+        assert_eq!(names, ["browser", "compiler", "idle"]);
+    }
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn redacts_secret_flags_env_pairs_and_url_credentials() {
+        let line = redact_command_line(&args(&[
+            "server",
+            "--api-key=abc123",
+            "--token",
+            "t0ps3cret",
+            "--port",
+            "8080",
+            "DB_PASSWORD=hunter2",
+            "postgres://admin:pa55@db.local:5432/app?sslmode=require&access_token=xyz",
+        ]));
+        assert!(!line.contains("abc123"));
+        assert!(!line.contains("t0ps3cret"));
+        assert!(!line.contains("hunter2"));
+        assert!(!line.contains("pa55"));
+        assert!(!line.contains("xyz"));
+        assert!(line.contains("--port 8080"));
+        assert!(
+            line.contains(
+                "postgres://admin:***@db.local:5432/app?sslmode=require&access_token=***"
+            )
+        );
+    }
+
+    #[test]
+    fn leaves_ordinary_arguments_untouched() {
+        let original = args(&["node", "server.js", "--keyboard-layout", "us", "--verbose"]);
+        assert_eq!(
+            redact_command_line(&original),
+            "node server.js --keyboard-layout us --verbose"
+        );
+    }
+
+    #[test]
+    fn secret_flag_followed_by_another_flag_masks_nothing_extra() {
+        assert_eq!(
+            redact_command_line(&args(&["app", "--no-auth", "--port", "80"])),
+            "app --no-auth --port 80"
         );
     }
 }

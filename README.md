@@ -60,8 +60,8 @@ All tools are read-only and use object-shaped JSON input schemas.
 | `system_overview` | `{}` | CPU count and usage, total/available RAM, OS details, host name, and uptime. |
 | `disk_usage` | `{}` | Mounted disks with filesystem, mount point, and total/available bytes. |
 | `repo_status` | `{"path":"relative/repo"}` | Canonical path, branch, dirty-file count, and latest commit summary. |
-| `top_processes` | `{"limit":10,"sort":"cpu"}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. Optional `compact` returns only the count and the single top process. |
-| `port_check` | `{"ports":[80,443],"compact":true}` | Listening state and owning process for requested local TCP ports (IPv4 and IPv6, any local address). `compact` omits names and command lines. |
+| `top_processes` | `{"limit":10,"sort":"cpu","compact":true}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. Each entry has per-core `cpu_usage_percent` and machine-wide `cpu_percent_of_machine`. `compact` keeps the ranked list with only pid, name, and the sort metric. |
+| `port_check` | `{"ports":[80,443],"compact":true}` | Listening state and owning process for requested local TCP ports (IPv4 and IPv6, any local address). Secret-looking command-line values are masked. `compact` omits names and command lines. |
 | `gpu_telemetry` | `{"compact":true}` | NVIDIA GPU name, VRAM, temperature, and utilization using NVML. `compact` returns a short per-device summary. |
 | `workspace_pulse` | `{"path":"relative/repo","compact":true}` | Allowlisted Git status, unpushed count when an upstream is configured, and sizes of common build caches. |
 
@@ -81,7 +81,7 @@ directories and does not execute arbitrary shell commands or follow symlinks.
 ## MCP resources
 
 - `sys://telemetry/snapshot` provides a fresh JSON snapshot of CPU, memory, OS,
-  host, uptime, and rolling trend statistics.
+  host, uptime, and rolling trend statistics (summary only, without raw samples).
 - `sys://telemetry/trends` provides the bounded recent CPU, memory, and swap
   samples and aggregate statistics, including CPU p95 and memory delta in
   MB/minute.
@@ -162,6 +162,10 @@ directories. Alternatively, omit those arguments and configure
 - `src/tools.rs` contains typed tool and prompt routers, MCP resource handlers,
   allowlisted repository inspection, workspace cache sizing, and compact
   response formatting.
+
+Tool, prompt, and resource handlers are async and run host inspection (CPU
+sampling windows, process scans, Git) on Tokio's blocking pool, so a slow
+inspection never stalls other MCP requests or the background sampler.
 
 The provider boundary keeps host-dependent inspection out of MCP handlers so
 their behavior can be tested deterministically without relying on a particular

@@ -14,19 +14,20 @@ themselves come from the server; do not restate them to the user.
 - **Observe, never act.** Every tool is read-only. If the fix is "kill PID 4312" or
   "delete `target/`", recommend it and let the user decide; do not run it via shell
   unless they ask.
-- **Start compact.** Pass `"compact": true` to `port_check`, `gpu_telemetry`, and
-  `workspace_pulse` first. Re-call without it only when you need the omitted detail
-  (command lines, per-cache sizes, VRAM numbers). Exception: compact `top_processes`
-  returns only the single busiest process, so leave it off when you need a ranked list
-  and keep `limit` small instead.
+- **Start compact.** Pass `"compact": true` to `top_processes`, `port_check`,
+  `gpu_telemetry`, and `workspace_pulse` first. Re-call without it only when you need
+  the omitted detail (both CPU figures, command lines, per-cache sizes, VRAM numbers).
 - **One snapshot is not a trend.** A single CPU reading can be a spike. For "it has been
   slow for a while", read the `sys://telemetry/trends` resource and look at `summary`
   (`cpu_usage_percent.p95`, `memory_used_bytes.delta_mb_per_minute`), not the raw
   `samples` array. The buffer only covers about the last 5 minutes and is empty right
   after the server starts (`sample_count: 0`); say so rather than inferring.
-- **Units.** Sizes are bytes; convert to MB/GB for the user. CPU percent is
-  system-wide for `system_overview` and per-process (can exceed 100 on multi-core)
-  for `top_processes`.
+- **Units.** Sizes are bytes; convert to MB/GB for the user. Quote
+  `cpu_percent_of_machine` (0–100 across all cores) for processes; their
+  `cpu_usage_percent` is per core and can exceed 100. `system_overview` CPU is already
+  machine-wide.
+- **Masked command lines.** `port_check` replaces secret-looking values (tokens,
+  passwords, URL credentials) with `***`. Never try to recover them.
 - **Separate observation from hypothesis** in the answer: "Chrome is using 6.1 GB"
   is an observation; "a tab is leaking memory" is a hypothesis.
 
@@ -53,7 +54,7 @@ directory** configured on the server (`--allow-dir` / `SYS_PULSE_ALLOWED_BASES`)
 2. Read `sys://telemetry/trends` to check if load is sustained (high p95) or memory is
    growing (positive `delta_mb_per_minute`).
 3. `top_processes` with `sort: "cpu"` or `sort: "memory"`, whichever step 1–2 pointed
-   to, with `limit` 5–10 (not compact, so you get the ranked list).
+   to, with `limit` 5–10 and `compact: true`.
 4. Only if it looks disk-related (low free space, slow saves or installs): `disk_usage`.
 5. Only if the workload is GPU-bound (ML training, games, rendering): `gpu_telemetry`.
 6. Report the top two or three suspects with numbers, plus the next check the user can

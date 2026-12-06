@@ -174,6 +174,23 @@ def main() -> int:
             not overview.get("isError") and "cpu_count" in (overview.get("structuredContent") or {}),
         )
 
+        processes = client.call_tool("top_processes", {"limit": 3})
+        process_rows = (processes.get("structuredContent") or {}).get("processes", [])
+        check(
+            "top_processes reports machine-normalized CPU",
+            bool(process_rows) and all("cpu_percent_of_machine" in row for row in process_rows),
+        )
+        compact = client.call_tool("top_processes", {"limit": 3, "compact": True})
+        compact_rows = (compact.get("structuredContent") or {}).get("processes", [])
+        check("compact top_processes returns a ranked list", len(compact_rows) == 3, str(compact_rows))
+
+        snapshot = client.request("resources/read", {"uri": "sys://telemetry/snapshot"})
+        snapshot_data = json.loads(snapshot["contents"][0]["text"])
+        check(
+            "snapshot resource omits raw trend samples",
+            "trends" in snapshot_data and "samples" not in snapshot_data["trends"],
+        )
+
         bad_ports = client.call_tool("port_check", {"ports": []})
         check(
             "empty port list is a structured INVALID_PORTS error",

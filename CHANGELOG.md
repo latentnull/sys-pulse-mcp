@@ -58,3 +58,8 @@
 - feat(config): add a project `.mcp.json` driven by `SYS_PULSE_BIN`, `SYS_PULSE_ALLOWED_BASES`, and `SYS_PULSE_SAMPLE_INTERVAL_SECS`.
 - test(ci): add `scripts/validate_skill.py`, an end-to-end `scripts/smoke_test.py`, and trigger evals; run both scripts in CI.
 - fix(cli): list `--sample-interval-secs`, its range, and `--help` in the help text.
+- fix(runtime): run tool, prompt, and resource inspection on Tokio's blocking pool and release the telemetry lock during CPU sampling windows, so slow calls no longer stall other requests or the sampler.
+- fix(diagnostics): make compact `top_processes` return the ranked list (pid, name, sort metric) instead of only the single top process.
+- feat(diagnostics): add machine-normalized `cpu_percent_of_machine` alongside per-core `cpu_usage_percent` in process results.
+- fix(security): mask secret-looking flag values, `NAME=value` secrets, and URL credentials in `port_check` command lines.
+- perf(mcp): return only rolling trend statistics in `sys://telemetry/snapshot`, leaving raw samples to `sys://telemetry/trends`.

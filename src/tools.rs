@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::telemetry::{ProcessSort, SampleHistory, TelemetryProvider};
+use crate::telemetry::{ProcessSort, SampleHistory, TelemetryProvider, rank_processes};
 
 const ALLOWED_BASES_ENV: &str = "SYS_PULSE_ALLOWED_BASES";
 const DEFAULT_PROCESS_LIMIT: usize = 10;
@@ -171,11 +171,12 @@ impl SysPulseServer {
         description = "Return a single current reading of CPU count and usage, total and available RAM, OS details, host name, and uptime. Use as the first check for slowness or memory pressure; for sustained load read the sys://telemetry/trends resource instead of calling this repeatedly.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn system_overview(
+    async fn system_overview(
         &self,
         Parameters(_input): Parameters<SystemOverviewInput>,
     ) -> CallToolResult {
-        match self.provider.system_overview() {
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.system_overview()).await {
             Ok(data) => CallToolResult::structured(data),
             Err(message) => CallToolResult::structured_error(json!({
                 "error_code": "SYSTEM_INSPECTION_FAILED",
@@ -186,10 +187,13 @@ impl SysPulseServer {
 
     /// List top processes, sorted by CPU or resident memory.
     #[tool(
-        description = "List the busiest local processes sorted by `cpu` (default) or `memory`, limit 1 to 100 (default 10). Use to find what is consuming CPU or RAM. Per-process CPU can exceed 100 on multi-core machines. compact=true returns only the single top process, so omit it when you need a ranked list.",
+        description = "List the busiest local processes sorted by `cpu` (default) or `memory`, limit 1 to 100 (default 10). Use to find what is consuming CPU or RAM. Each entry has cpu_usage_percent (percent of one core, can exceed 100) and cpu_percent_of_machine (0 to 100 across all cores). compact=true returns the same ranked list with only pid, name, and the sort metric.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn top_processes(&self, Parameters(input): Parameters<TopProcessesInput>) -> CallToolResult {
+    async fn top_processes(
+        &self,
+        Parameters(input): Parameters<TopProcessesInput>,
+    ) -> CallToolResult {
         let limit = input.limit.unwrap_or(DEFAULT_PROCESS_LIMIT);
         if !(1..=MAX_PROCESS_LIMIT).contains(&limit) {
             return CallToolResult::structured_error(json!({
@@ -198,15 +202,14 @@ impl SysPulseServer {
             }));
         }
 
-        match self
-            .provider
-            .top_processes(limit, input.sort.unwrap_or_default())
-        {
-            Ok(processes) => {
-                let sort = input.sort.unwrap_or_default();
+        let sort = input.sort.unwrap_or_default();
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.processes()).await {
+            Ok(snapshot) => {
                 let result = json!({
                     "sort": sort,
-                    "processes": processes,
+                    "logical_cpus": snapshot.logical_cpus,
+                    "processes": rank_processes(&snapshot, limit, sort),
                 });
                 CallToolResult::structured(if input.compact.unwrap_or(false) {
                     compact_process_result(&result)
@@ -223,17 +226,19 @@ impl SysPulseServer {
 
     /// Report which local processes own listening TCP sockets on the requested ports.
     #[tool(
-        description = "Find which local process (PID, name, command line) is listening on each requested TCP port, for IPv4 and IPv6 on any local address. Use for 'port already in use' or 'what is running on port N'. Reads the OS socket table only; it never opens connections and cannot check remote hosts. Accepts 1 to 64 ports. Owner details may require elevated permissions.",
+        description = "Find which local process (PID, name, command line) is listening on each requested TCP port, for IPv4 and IPv6 on any local address. Use for 'port already in use' or 'what is running on port N'. Reads the OS socket table only; it never opens connections and cannot check remote hosts. Accepts 1 to 64 ports. Owner details may require elevated permissions. Secret-looking values in command lines (tokens, passwords, URL credentials) are masked.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn port_check(&self, Parameters(input): Parameters<PortCheckInput>) -> CallToolResult {
+    async fn port_check(&self, Parameters(input): Parameters<PortCheckInput>) -> CallToolResult {
         if input.ports.is_empty() || input.ports.len() > MAX_PORTS_PER_REQUEST {
             return CallToolResult::structured_error(json!({
                 "error_code": "INVALID_PORTS",
                 "message": format!("Provide 1 to {MAX_PORTS_PER_REQUEST} TCP ports."),
             }));
         }
-        match self.provider.port_owners(&input.ports) {
+        let provider = Arc::clone(&self.provider);
+        let ports = input.ports;
+        match run_blocking(move || provider.port_owners(&ports)).await {
             Ok(ports) => {
                 let result = json!({ "ports": ports });
                 CallToolResult::structured(if input.compact.unwrap_or(false) {
@@ -254,9 +259,13 @@ impl SysPulseServer {
         description = "Return NVIDIA GPU name, VRAM usage, temperature, and utilization via NVML. Use only for GPU-bound workloads (ML training, rendering, games) or VRAM questions. Returns GPU_TELEMETRY_UNAVAILABLE on machines without an NVIDIA GPU or driver; do not retry.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn gpu_telemetry(&self, Parameters(input): Parameters<GpuTelemetryInput>) -> CallToolResult {
+    async fn gpu_telemetry(
+        &self,
+        Parameters(input): Parameters<GpuTelemetryInput>,
+    ) -> CallToolResult {
         let compact = input.compact.unwrap_or(false);
-        match self.provider.gpu_telemetry() {
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.gpu_telemetry()).await {
             Ok(gpus) => {
                 let result = json!({ "gpus": gpus });
                 CallToolResult::structured(if compact {
@@ -274,15 +283,13 @@ impl SysPulseServer {
         description = "Report Git branch, dirty-file count, commits ahead of the upstream, and sizes of the target, node_modules, .venv, and dist folders for a repository beneath an allowed base. Use for 'ready to push?' or 'how big are my build caches'. Slower than repo_status because it walks cache folders; prefer compact=true. path is relative to an allowed base (see sys://config/allowed-bases).",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn workspace_pulse(
+    async fn workspace_pulse(
         &self,
         Parameters(input): Parameters<WorkspacePulseInput>,
     ) -> CallToolResult {
-        match workspace_pulse_data(
-            &input.path,
-            &self.allowed_bases,
-            input.compact.unwrap_or(false),
-        ) {
+        let bases = self.allowed_bases.clone();
+        let compact = input.compact.unwrap_or(false);
+        match run_repo_task(move || workspace_pulse_data(&input.path, &bases, compact)).await {
             Ok(result) => CallToolResult::structured(result),
             Err(error) => CallToolResult::structured_error(json!({
                 "error_code": error.code,
@@ -296,8 +303,9 @@ impl SysPulseServer {
         description = "List mounted disks and partitions with filesystem, mount point, total bytes, and available bytes. Use for low-disk-space questions or slow installs and saves.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn disk_usage(&self, Parameters(_input): Parameters<DiskUsageInput>) -> CallToolResult {
-        match self.provider.disk_usage() {
+    async fn disk_usage(&self, Parameters(_input): Parameters<DiskUsageInput>) -> CallToolResult {
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.disk_usage()).await {
             Ok(disks) => CallToolResult::structured(disks),
             Err(error) => CallToolResult::structured_error(json!({
                 "error_code": "DISK_INSPECTION_FAILED",
@@ -311,8 +319,9 @@ impl SysPulseServer {
         description = "Return the current branch, dirty-file count, and latest commit for a Git repository beneath an allowed base. Fast; use when only branch and working-tree state matter (use workspace_pulse for unpushed commits and cache sizes). path is relative to an allowed base (see sys://config/allowed-bases), or \".\" for the base itself; absolute paths and .. are rejected.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    fn repo_status(&self, Parameters(input): Parameters<RepoStatusInput>) -> CallToolResult {
-        match inspect_repo(&input.path, &self.allowed_bases) {
+    async fn repo_status(&self, Parameters(input): Parameters<RepoStatusInput>) -> CallToolResult {
+        let bases = self.allowed_bases.clone();
+        match run_repo_task(move || inspect_repo(&input.path, &bases)).await {
             Ok(status) => CallToolResult::structured(status),
             Err(error) => CallToolResult::structured_error(json!({
                 "error_code": error.code,
@@ -328,13 +337,13 @@ impl SysPulseServer {
     #[prompt(
         description = "Create a structured diagnostic workflow for investigating a system bottleneck."
     )]
-    fn diagnose_bottleneck(
+    async fn diagnose_bottleneck(
         &self,
         Parameters(arguments): Parameters<DiagnoseBottleneckArguments>,
     ) -> GetPromptResult {
-        let telemetry = self
-            .provider
-            .system_overview()
+        let provider = Arc::clone(&self.provider);
+        let telemetry = run_blocking(move || provider.system_overview())
+            .await
             .map(|data| serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_owned()))
             .unwrap_or_else(|error| format!("Telemetry unavailable: {error}"));
         let workload = arguments
@@ -359,11 +368,13 @@ impl SysPulseServer {
     #[prompt(
         description = "Review the current status of an allowlisted Git repository before pushing."
     )]
-    fn pre_push_check(
+    async fn pre_push_check(
         &self,
         Parameters(arguments): Parameters<PrePushCheckArguments>,
     ) -> GetPromptResult {
-        let status = inspect_repo(&arguments.path, &self.allowed_bases)
+        let bases = self.allowed_bases.clone();
+        let status = run_repo_task(move || inspect_repo(&arguments.path, &bases))
+            .await
             .map(|value| serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned()))
             .unwrap_or_else(|error| {
                 format!(
@@ -418,7 +429,8 @@ impl ServerHandler for SysPulseServer {
         Ok(ListResourcesResult::with_all_items(vec![
             Resource::new("sys://telemetry/snapshot", "System telemetry snapshot")
                 .with_description(
-                    "A fresh snapshot of CPU, memory, operating system, uptime, and rolling trends.",
+                    "A fresh CPU, memory, OS, and uptime snapshot with rolling trend statistics \
+                     (no raw samples; read sys://telemetry/trends for those).",
                 )
                 .with_mime_type("application/json"),
             Resource::new("sys://telemetry/trends", "Telemetry trends")
@@ -455,9 +467,12 @@ impl ServerHandler for SysPulseServer {
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let contents = if request.uri == "sys://telemetry/snapshot" {
-            let mut snapshot = self.provider.system_overview().map_err(|error| {
-                ErrorData::internal_error(format!("Could not collect telemetry: {error}"), None)
-            })?;
+            let provider = Arc::clone(&self.provider);
+            let mut snapshot = run_blocking(move || provider.system_overview())
+                .await
+                .map_err(|error| {
+                    ErrorData::internal_error(format!("Could not collect telemetry: {error}"), None)
+                })?;
             let trends = self.sample_history.read().map_err(|error| {
                 ErrorData::internal_error(
                     format!("Could not read telemetry history: {error}"),
@@ -465,7 +480,7 @@ impl ServerHandler for SysPulseServer {
                 )
             })?;
             if let Some(snapshot) = snapshot.as_object_mut() {
-                snapshot.insert("trends".to_owned(), trends.trends());
+                snapshot.insert("trends".to_owned(), trends.trends_summary());
             }
             let text = serde_json::to_string_pretty(&snapshot).map_err(|error| {
                 ErrorData::internal_error(format!("Could not serialize telemetry: {error}"), None)
@@ -492,12 +507,16 @@ impl ServerHandler for SysPulseServer {
             })?;
             ResourceContents::text(text, request.uri)
         } else if let Some(path) = request.uri.strip_prefix("sys://repositories/") {
-            let status = inspect_repo(path, &self.allowed_bases).map_err(|error| {
-                ErrorData::resource_not_found(
-                    format!("Repository resource is unavailable: {}", error.message),
-                    Some(json!({ "error_code": error.code })),
-                )
-            })?;
+            let path = path.to_owned();
+            let bases = self.allowed_bases.clone();
+            let status = run_repo_task(move || inspect_repo(&path, &bases))
+                .await
+                .map_err(|error| {
+                    ErrorData::resource_not_found(
+                        format!("Repository resource is unavailable: {}", error.message),
+                        Some(json!({ "error_code": error.code })),
+                    )
+                })?;
             let text = serde_json::to_string_pretty(&status).map_err(|error| {
                 ErrorData::internal_error(
                     format!("Could not serialize repository status: {error}"),
@@ -516,6 +535,30 @@ impl ServerHandler for SysPulseServer {
     }
 }
 
+/// Run host inspection on Tokio's blocking pool so sampling sleeps and Git calls never
+/// stall the async runtime that serves MCP requests.
+async fn run_blocking<T, F>(task: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|error| format!("Background inspection task failed: {error}"))?
+}
+
+async fn run_repo_task<F>(task: F) -> Result<Value, RepoStatusError>
+where
+    F: FnOnce() -> Result<Value, RepoStatusError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(task).await.map_err(|error| {
+        RepoStatusError::new(
+            "GIT_COMMAND_FAILED",
+            format!("Background repository task failed: {error}"),
+        )
+    })?
+}
+
 fn gpu_unavailable_result(message: String) -> CallToolResult {
     CallToolResult::structured_error(json!({
         "error_code": "GPU_TELEMETRY_UNAVAILABLE",
@@ -524,23 +567,32 @@ fn gpu_unavailable_result(message: String) -> CallToolResult {
 }
 
 fn compact_process_result(result: &Value) -> Value {
-    let processes = result["processes"].as_array().cloned().unwrap_or_default();
     let sort = result["sort"].as_str().unwrap_or("cpu");
-    let top_process = processes.first().map(|process| {
-        json!({
-            "pid": process["pid"],
-            "name": process["name"],
-            "primary_value": if sort == "memory" {
-                process["memory_bytes"].clone()
-            } else {
-                process["cpu_usage_percent"].clone()
-            },
+    let metric = if sort == "memory" {
+        "memory_bytes"
+    } else {
+        "cpu_percent_of_machine"
+    };
+    let processes = result["processes"]
+        .as_array()
+        .map(|processes| {
+            processes
+                .iter()
+                .map(|process| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("pid".to_owned(), process["pid"].clone());
+                    entry.insert("name".to_owned(), process["name"].clone());
+                    entry.insert(metric.to_owned(), process[metric].clone());
+                    Value::Object(entry)
+                })
+                .collect::<Vec<_>>()
         })
-    });
+        .unwrap_or_default();
     json!({
         "sort": sort,
+        "metric": metric,
         "returned_count": processes.len(),
-        "top_process": top_process,
+        "processes": processes,
     })
 }
 
@@ -925,7 +977,8 @@ mod tests {
         let child = root.join("repo");
         fs::create_dir(&child).expect("child directory should be created");
 
-        let resolved = resolve_repo_path("repo", &[root.clone()]).expect("path should resolve");
+        let resolved =
+            resolve_repo_path("repo", std::slice::from_ref(&root)).expect("path should resolve");
         assert_eq!(
             resolved,
             fs::canonicalize(child).expect("child should canonicalize")
@@ -1036,16 +1089,18 @@ mod tests {
         assert!(info.capabilities.resources.is_some());
     }
 
-    #[test]
-    fn bottleneck_prompt_includes_symptom_and_optional_workload() {
+    #[tokio::test]
+    async fn bottleneck_prompt_includes_symptom_and_optional_workload() {
         let server = SysPulseServer::with_mock_provider(vec![
             std::env::current_dir().expect("current directory should be available"),
         ])
         .expect("mock-backed server should use its default allowed base");
-        let prompt = server.diagnose_bottleneck(Parameters(DiagnoseBottleneckArguments {
-            symptom: "slow builds".to_owned(),
-            workload: Some("parallel Rust compilation".to_owned()),
-        }));
+        let prompt = server
+            .diagnose_bottleneck(Parameters(DiagnoseBottleneckArguments {
+                symptom: "slow builds".to_owned(),
+                workload: Some("parallel Rust compilation".to_owned()),
+            }))
+            .await;
         let output = serde_json::to_string(&prompt).expect("prompt serializes");
 
         assert!(output.contains("slow builds"));
@@ -1053,59 +1108,82 @@ mod tests {
         assert!(output.contains("Current telemetry snapshot"));
     }
 
-    #[test]
-    fn pre_push_prompt_reports_repository_status_or_validation_error() {
+    #[tokio::test]
+    async fn pre_push_prompt_reports_repository_status_or_validation_error() {
         let server = SysPulseServer::with_mock_provider(vec![
             std::env::current_dir().expect("current directory should be available"),
         ])
         .expect("mock-backed server should use its default allowed base");
-        let prompt = server.pre_push_check(Parameters(PrePushCheckArguments {
-            path: "../outside".to_owned(),
-        }));
+        let prompt = server
+            .pre_push_check(Parameters(PrePushCheckArguments {
+                path: "../outside".to_owned(),
+            }))
+            .await;
         let output = serde_json::to_string(&prompt).expect("prompt serializes");
 
         assert!(output.contains("read-only"));
         assert!(output.contains("INVALID_PATH"));
     }
 
-    #[test]
-    fn mock_provider_drives_process_and_port_handlers_deterministically() {
+    #[tokio::test]
+    async fn mock_provider_drives_process_and_port_handlers_deterministically() {
         let server = SysPulseServer::with_mock_provider(vec![
             std::env::current_dir().expect("current directory should be available"),
         ])
         .expect("mock-backed server should initialize");
-        let processes = server.top_processes(Parameters(TopProcessesInput {
-            limit: Some(1),
-            sort: Some(ProcessSort::Cpu),
-            compact: Some(false),
-        }));
+        let processes = server
+            .top_processes(Parameters(TopProcessesInput {
+                limit: Some(1),
+                sort: Some(ProcessSort::Cpu),
+                compact: Some(false),
+            }))
+            .await;
         let process_data = processes
             .structured_content
             .expect("structured process result");
         assert_eq!(process_data["processes"][0]["name"], "mock-indexer");
+        assert_eq!(process_data["processes"][0]["cpu_percent_of_machine"], 6.25);
+        assert_eq!(process_data["logical_cpus"], 4);
         assert_eq!(process_data["processes"].as_array().unwrap().len(), 1);
 
-        let ports = server.port_check(Parameters(super::PortCheckInput {
-            ports: vec![8080, 9000],
-            compact: Some(true),
-        }));
+        let compact = server
+            .top_processes(Parameters(TopProcessesInput {
+                limit: Some(3),
+                sort: Some(ProcessSort::Memory),
+                compact: Some(true),
+            }))
+            .await
+            .structured_content
+            .expect("structured compact result");
+        assert_eq!(compact["returned_count"], 3);
+        assert_eq!(compact["processes"][0]["memory_bytes"], 4096);
+        assert!(compact["processes"][0].get("cpu_usage_percent").is_none());
+
+        let ports = server
+            .port_check(Parameters(super::PortCheckInput {
+                ports: vec![8080, 9000],
+                compact: Some(true),
+            }))
+            .await;
         let port_data = ports.structured_content.expect("structured port result");
         assert_eq!(port_data["ports"][0]["listening"], true);
         assert_eq!(port_data["ports"][0]["owner_pids"][0], 7);
         assert_eq!(port_data["ports"][1]["listening"], false);
     }
 
-    #[test]
-    fn rejects_empty_or_oversized_port_requests_before_provider_lookup() {
+    #[tokio::test]
+    async fn rejects_empty_or_oversized_port_requests_before_provider_lookup() {
         let server = SysPulseServer::with_mock_provider(vec![
             std::env::current_dir().expect("current directory should be available"),
         ])
         .expect("mock-backed server should initialize");
         for ports in [Vec::new(), vec![1; 65]] {
-            let result = server.port_check(Parameters(super::PortCheckInput {
-                ports,
-                compact: None,
-            }));
+            let result = server
+                .port_check(Parameters(super::PortCheckInput {
+                    ports,
+                    compact: None,
+                }))
+                .await;
             assert_eq!(result.is_error, Some(true));
         }
     }
@@ -1179,8 +1257,14 @@ mod tests {
             ]
         }));
         assert_eq!(process_result["returned_count"], 2);
-        assert_eq!(process_result["top_process"]["name"], "compiler");
-        assert!(process_result.get("processes").is_none());
+        assert_eq!(process_result["metric"], "memory_bytes");
+        assert_eq!(process_result["processes"][1]["name"], "worker");
+        assert_eq!(process_result["processes"][1]["memory_bytes"], 1024);
+        assert!(
+            process_result["processes"][0]
+                .get("cpu_usage_percent")
+                .is_none()
+        );
 
         let gpu_result = compact_gpu_result(&json!({
             "gpus": [{
