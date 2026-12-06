@@ -1,3 +1,4 @@
+mod schemas;
 mod telemetry;
 mod tools;
 

@@ -63,3 +63,8 @@
 - feat(diagnostics): add machine-normalized `cpu_percent_of_machine` alongside per-core `cpu_usage_percent` in process results.
 - fix(security): mask secret-looking flag values, `NAME=value` secrets, and URL credentials in `port_check` command lines.
 - perf(mcp): return only rolling trend statistics in `sys://telemetry/snapshot`, leaving raw samples to `sys://telemetry/trends`.
+- feat(diagnostics): list every listening TCP port when `port_check` is called without `ports`, and report each port's bound `local_addresses`.
+- feat(diagnostics): add `group_by_name` to `top_processes` to sum same-named processes with a process count and pids.
+- feat(diagnostics): add `network_io` and `disk_io` tools that measure per-interface and per-disk throughput over a bounded window.
+- feat(workspace): size `.next`, `build`, `__pycache__`, `.gradle`, and `.turbo` by default and accept validated `extra_caches` names.
+- feat(mcp): advertise an `outputSchema` for every tool and validate live results against it in the smoke test.

@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeMap,
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    net::IpAddr,
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState, get_sockets_info};
@@ -11,13 +11,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sysinfo::{
-    Disks, MINIMUM_CPU_UPDATE_INTERVAL, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
+    Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, ProcessRefreshKind, ProcessesToUpdate, System,
+    UpdateKind,
 };
 
 pub const DEFAULT_HISTORY_CAPACITY: usize = 150;
 /// Gap between the two CPU refreshes needed to compute usage deltas.
 const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(200);
 const REDACTED: &str = "***";
+/// Maximum PIDs listed for one grouped process name.
+const MAX_GROUP_PIDS: usize = 10;
 const SECRET_NAME_HINTS: [&str; 12] = [
     "token",
     "secret",
@@ -63,7 +66,12 @@ pub trait TelemetryProvider: Send + Sync + 'static {
     fn disk_usage(&self) -> Result<Value, String>;
     fn processes(&self) -> Result<ProcessSnapshot, String>;
     fn gpu_telemetry(&self) -> Result<Vec<Value>, String>;
-    fn port_owners(&self, ports: &[u16]) -> Result<Vec<Value>, String>;
+    /// Owners of listening TCP sockets for `ports`, or for every listening port when `None`.
+    fn port_owners(&self, ports: Option<&[u16]>) -> Result<Vec<Value>, String>;
+    /// Per-interface network throughput measured over `window`.
+    fn network_io(&self, window: Duration) -> Result<Vec<Value>, String>;
+    /// Per-disk read/write throughput measured over `window`.
+    fn disk_io(&self, window: Duration) -> Result<Vec<Value>, String>;
     fn sample(&self) -> Result<TelemetrySample, String>;
 }
 
@@ -193,46 +201,58 @@ impl TelemetryProvider for SystemTelemetryProvider {
             .collect()
     }
 
-    fn port_owners(&self, ports: &[u16]) -> Result<Vec<Value>, String> {
+    fn port_owners(&self, ports: Option<&[u16]>) -> Result<Vec<Value>, String> {
         let sockets = get_sockets_info(
             AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
             ProtocolFlags::TCP,
         )
         .map_err(|error| format!("Could not inspect local TCP sockets: {error}"))?;
+        let listeners: Vec<(u16, IpAddr, Vec<u32>)> = sockets
+            .iter()
+            .filter_map(|socket| match &socket.protocol_socket_info {
+                ProtocolSocketInfo::Tcp(tcp) if tcp.state == TcpState::Listen => Some((
+                    tcp.local_port,
+                    tcp.local_addr,
+                    socket.associated_pids.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let requested: Vec<u16> = match ports {
+            Some(ports) => ports.to_vec(),
+            None => listeners
+                .iter()
+                .map(|(port, _, _)| *port)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        };
         self.with_system(|system| {
             system.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
                 ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
             );
-            Ok(ports
+            Ok(requested
                 .iter()
                 .map(|port| {
                     let mut owners = BTreeMap::<u32, Value>::new();
-                    let listening = sockets.iter().any(|socket| {
-                        matches!(
-                            &socket.protocol_socket_info,
-                            ProtocolSocketInfo::Tcp(tcp)
-                                if tcp.local_port == *port && tcp.state == TcpState::Listen
-                        )
-                    });
-                    for socket in &sockets {
-                        let ProtocolSocketInfo::Tcp(tcp) = &socket.protocol_socket_info else {
-                            continue;
-                        };
-                        if tcp.local_port != *port || tcp.state != TcpState::Listen {
-                            continue;
-                        }
-                        for pid in &socket.associated_pids {
-                            let process = system.processes().iter().find(|(candidate, _)| {
-                                candidate.as_u32() == *pid
-                            });
+                    let mut addresses = BTreeSet::<String>::new();
+                    for (_, address, pids) in listeners.iter().filter(|(local, _, _)| local == port) {
+                        addresses.insert(address.to_string());
+                        for pid in pids {
+                            let process = system
+                                .processes()
+                                .iter()
+                                .find(|(candidate, _)| candidate.as_u32() == *pid);
                             let owner = match process {
                                 Some((_, process)) => json!({
                                     "pid": pid,
                                     "process_name": process.name().to_string_lossy(),
                                     "command_line": redact_command_line(
-                                        &process.cmd().iter()
+                                        &process
+                                            .cmd()
+                                            .iter()
                                             .map(|part| part.to_string_lossy().into_owned())
                                             .collect::<Vec<_>>(),
                                     ),
@@ -248,10 +268,12 @@ impl TelemetryProvider for SystemTelemetryProvider {
                             owners.insert(*pid, owner);
                         }
                     }
+                    let listening = !addresses.is_empty();
                     let owners: Vec<Value> = owners.into_values().collect();
                     json!({
                         "port": port,
                         "listening": listening,
+                        "local_addresses": addresses,
                         "owners": owners,
                         "attribution_available": !owners.is_empty(),
                         "attribution_note": if owners.is_empty() && listening {
@@ -263,6 +285,51 @@ impl TelemetryProvider for SystemTelemetryProvider {
                 })
                 .collect())
         })
+    }
+
+    fn network_io(&self, window: Duration) -> Result<Vec<Value>, String> {
+        let mut networks =
+            Networks::new_with_refreshed_list().map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        std::thread::sleep(window);
+        networks.refresh(true);
+        let seconds = started.elapsed().as_secs_f64().max(0.001);
+        let mut interfaces: Vec<Value> = networks
+            .iter()
+            .map(|(name, data)| {
+                json!({
+                    "name": name.to_string_lossy(),
+                    "received_bytes_per_sec": round2(data.received() as f64 / seconds),
+                    "transmitted_bytes_per_sec": round2(data.transmitted() as f64 / seconds),
+                    "total_received_bytes": data.total_received(),
+                    "total_transmitted_bytes": data.total_transmitted(),
+                })
+            })
+            .collect();
+        interfaces.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+        Ok(interfaces)
+    }
+
+    fn disk_io(&self, window: Duration) -> Result<Vec<Value>, String> {
+        let mut disks = Disks::new_with_refreshed_list().map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        std::thread::sleep(window);
+        disks.refresh(true);
+        let seconds = started.elapsed().as_secs_f64().max(0.001);
+        Ok(disks
+            .iter()
+            .map(|disk| {
+                let usage = disk.usage();
+                json!({
+                    "name": disk.name().to_string_lossy(),
+                    "mount_point": disk.mount_point().to_string_lossy(),
+                    "read_bytes_per_sec": round2(usage.read_bytes as f64 / seconds),
+                    "written_bytes_per_sec": round2(usage.written_bytes as f64 / seconds),
+                    "total_read_bytes": usage.total_read_bytes,
+                    "total_written_bytes": usage.total_written_bytes,
+                })
+            })
+            .collect())
     }
 
     fn sample(&self) -> Result<TelemetrySample, String> {
@@ -345,13 +412,15 @@ impl TelemetryProvider for MockTelemetryProvider {
         })])
     }
 
-    fn port_owners(&self, ports: &[u16]) -> Result<Vec<Value>, String> {
-        Ok(ports
+    fn port_owners(&self, ports: Option<&[u16]>) -> Result<Vec<Value>, String> {
+        let requested = ports.map_or_else(|| vec![8080], <[u16]>::to_vec);
+        Ok(requested
             .iter()
             .map(|port| {
                 json!({
                     "port": port,
                     "listening": *port == 8080,
+                    "local_addresses": if *port == 8080 { vec!["127.0.0.1"] } else { Vec::new() },
                     "owners": if *port == 8080 {
                         vec![json!({
                             "pid": 7,
@@ -367,6 +436,36 @@ impl TelemetryProvider for MockTelemetryProvider {
                 })
             })
             .collect())
+    }
+
+    fn network_io(&self, _window: Duration) -> Result<Vec<Value>, String> {
+        Ok(vec![
+            json!({
+                "name": "eth0",
+                "received_bytes_per_sec": 2048.0,
+                "transmitted_bytes_per_sec": 512.0,
+                "total_received_bytes": 1_000_000u64,
+                "total_transmitted_bytes": 250_000u64,
+            }),
+            json!({
+                "name": "idle0",
+                "received_bytes_per_sec": 0.0,
+                "transmitted_bytes_per_sec": 0.0,
+                "total_received_bytes": 0u64,
+                "total_transmitted_bytes": 0u64,
+            }),
+        ])
+    }
+
+    fn disk_io(&self, _window: Duration) -> Result<Vec<Value>, String> {
+        Ok(vec![json!({
+            "name": "mock-disk",
+            "mount_point": "/",
+            "read_bytes_per_sec": 4096.0,
+            "written_bytes_per_sec": 1024.0,
+            "total_read_bytes": 10_000_000u64,
+            "total_written_bytes": 5_000_000u64,
+        })])
     }
 
     fn sample(&self) -> Result<TelemetrySample, String> {
@@ -494,30 +593,74 @@ impl SampleHistory {
     }
 }
 
-/// Rank processes by CPU or memory and add machine-normalized CPU usage.
-pub fn rank_processes(snapshot: &ProcessSnapshot, limit: usize, sort: ProcessSort) -> Vec<Value> {
+struct RankedEntry {
+    name: String,
+    pids: Vec<u32>,
+    cpu_usage_percent: f64,
+    memory_bytes: u64,
+}
+
+/// Rank processes by CPU or memory and add machine-normalized CPU usage. With
+/// `group_by_name`, processes sharing an executable name are summed into one entry.
+pub fn rank_processes(
+    snapshot: &ProcessSnapshot,
+    limit: usize,
+    sort: ProcessSort,
+    group_by_name: bool,
+) -> Vec<Value> {
     let logical_cpus = snapshot.logical_cpus.max(1) as f64;
-    let mut ranked: Vec<&ProcessInfo> = snapshot.processes.iter().collect();
+    let mut entries: Vec<RankedEntry> = if group_by_name {
+        let mut groups = BTreeMap::<&str, RankedEntry>::new();
+        for process in &snapshot.processes {
+            let entry = groups
+                .entry(process.name.as_str())
+                .or_insert_with(|| RankedEntry {
+                    name: process.name.clone(),
+                    pids: Vec::new(),
+                    cpu_usage_percent: 0.0,
+                    memory_bytes: 0,
+                });
+            entry.pids.push(process.pid);
+            entry.cpu_usage_percent += f64::from(process.cpu_usage_percent);
+            entry.memory_bytes += process.memory_bytes;
+        }
+        groups.into_values().collect()
+    } else {
+        snapshot
+            .processes
+            .iter()
+            .map(|process| RankedEntry {
+                name: process.name.clone(),
+                pids: vec![process.pid],
+                cpu_usage_percent: f64::from(process.cpu_usage_percent),
+                memory_bytes: process.memory_bytes,
+            })
+            .collect()
+    };
     match sort {
-        ProcessSort::Cpu => {
-            ranked.sort_by(|left, right| right.cpu_usage_percent.total_cmp(&left.cpu_usage_percent))
-        }
-        ProcessSort::Memory => {
-            ranked.sort_by_key(|process| std::cmp::Reverse(process.memory_bytes))
-        }
+        ProcessSort::Cpu => entries
+            .sort_by(|left, right| right.cpu_usage_percent.total_cmp(&left.cpu_usage_percent)),
+        ProcessSort::Memory => entries.sort_by_key(|entry| std::cmp::Reverse(entry.memory_bytes)),
     }
-    ranked
+    entries
         .into_iter()
         .take(limit)
-        .map(|process| {
-            let cpu = f64::from(process.cpu_usage_percent);
-            json!({
-                "pid": process.pid,
-                "name": process.name,
-                "cpu_usage_percent": round2(cpu),
-                "cpu_percent_of_machine": round2(cpu / logical_cpus),
-                "memory_bytes": process.memory_bytes,
-            })
+        .map(|mut entry| {
+            let mut value = json!({
+                "name": entry.name,
+                "cpu_usage_percent": round2(entry.cpu_usage_percent),
+                "cpu_percent_of_machine": round2(entry.cpu_usage_percent / logical_cpus),
+                "memory_bytes": entry.memory_bytes,
+            });
+            if group_by_name {
+                entry.pids.sort_unstable();
+                value["process_count"] = json!(entry.pids.len());
+                entry.pids.truncate(MAX_GROUP_PIDS);
+                value["pids"] = json!(entry.pids);
+            } else {
+                value["pid"] = json!(entry.pids[0]);
+            }
+            value
         })
         .collect()
 }
@@ -745,7 +888,7 @@ mod tests {
 
     #[test]
     fn ranks_by_cpu_with_machine_normalized_usage() {
-        let ranked = rank_processes(&snapshot(), 2, ProcessSort::Cpu);
+        let ranked = rank_processes(&snapshot(), 2, ProcessSort::Cpu, false);
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0]["name"], "compiler");
         assert_eq!(ranked[0]["cpu_usage_percent"], 400.0);
@@ -754,8 +897,27 @@ mod tests {
     }
 
     #[test]
+    fn groups_processes_by_name_and_sums_usage() {
+        let mut grouped = snapshot();
+        grouped.processes.push(ProcessInfo {
+            pid: 4,
+            name: "browser".to_owned(),
+            cpu_usage_percent: 40.0,
+            memory_bytes: 60,
+        });
+        let ranked = rank_processes(&grouped, 10, ProcessSort::Memory, true);
+        assert_eq!(ranked[0]["name"], "browser");
+        assert_eq!(ranked[0]["process_count"], 2);
+        assert_eq!(ranked[0]["pids"], serde_json::json!([3, 4]));
+        assert_eq!(ranked[0]["memory_bytes"], 150);
+        assert_eq!(ranked[0]["cpu_usage_percent"], 120.0);
+        assert_eq!(ranked[0]["cpu_percent_of_machine"], 15.0);
+        assert!(ranked[0].get("pid").is_none());
+    }
+
+    #[test]
     fn ranks_by_memory() {
-        let ranked = rank_processes(&snapshot(), 10, ProcessSort::Memory);
+        let ranked = rank_processes(&snapshot(), 10, ProcessSort::Memory, false);
         let names: Vec<_> = ranked.iter().map(|entry| entry["name"].clone()).collect();
         assert_eq!(names, ["browser", "compiler", "idle"]);
     }

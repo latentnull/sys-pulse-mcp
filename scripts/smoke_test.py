@@ -26,6 +26,8 @@ EXPECTED_TOOLS = {
     "port_check",
     "gpu_telemetry",
     "workspace_pulse",
+    "network_io",
+    "disk_io",
 }
 EXPECTED_RESOURCES = {
     "sys://telemetry/snapshot",
@@ -33,6 +35,49 @@ EXPECTED_RESOURCES = {
     "sys://config/allowed-bases",
 }
 TIMEOUT_SECS = 30
+
+
+JSON_TYPES = {
+    "object": dict,
+    "array": list,
+    "string": str,
+    "boolean": bool,
+    "null": type(None),
+}
+
+
+def schema_errors(schema: dict, value, path: str = "$") -> list[str]:
+    """Minimal JSON Schema check: type, required, properties, items, additionalProperties."""
+    errors: list[str] = []
+    kinds = schema.get("type")
+    if kinds is not None:
+        kinds = kinds if isinstance(kinds, list) else [kinds]
+
+        def matches(kind: str) -> bool:
+            if kind == "integer":
+                return isinstance(value, int) and not isinstance(value, bool)
+            if kind == "number":
+                return isinstance(value, (int, float)) and not isinstance(value, bool)
+            return isinstance(value, JSON_TYPES[kind])
+
+        if not any(matches(kind) for kind in kinds):
+            return [f"{path}: expected {kinds}, got {type(value).__name__}"]
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: {value!r} not in {schema['enum']}")
+    if isinstance(value, dict):
+        for name in schema.get("required", []):
+            if name not in value:
+                errors.append(f"{path}: missing required {name!r}")
+        properties = schema.get("properties", {})
+        for name, item in value.items():
+            if name in properties:
+                errors.extend(schema_errors(properties[name], item, f"{path}.{name}"))
+            elif isinstance(schema.get("additionalProperties"), dict):
+                errors.extend(schema_errors(schema["additionalProperties"], item, f"{path}.{name}"))
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for index, item in enumerate(value):
+            errors.extend(schema_errors(schema["items"], item, f"{path}[{index}]"))
+    return errors
 
 
 def default_binary() -> Path:
@@ -147,6 +192,21 @@ def main() -> int:
         check("server instructions mention allowed-bases", "sys://config/allowed-bases" in (init.get("instructions") or ""))
 
         tools = {tool["name"]: tool for tool in client.request("tools/list")["tools"]}
+        check(
+            "every tool advertises an object outputSchema",
+            all((t.get("outputSchema") or {}).get("type") == "object" for t in tools.values()),
+        )
+        schema_failures: list[str] = []
+
+        def call(name: str, arguments: dict) -> dict:
+            result = client.call_tool(name, arguments)
+            content = result.get("structuredContent")
+            if not result.get("isError") and name in tools:
+                schema = tools[name].get("outputSchema") or {}
+                for error in schema_errors(schema, content):
+                    schema_failures.append(f"{name}{json.dumps(arguments)}: {error}")
+            return result
+
         check("all tools listed", EXPECTED_TOOLS <= tools.keys(), f"got {sorted(tools)}")
         check(
             "every tool is annotated read-only",
@@ -168,19 +228,19 @@ def main() -> int:
             not any(b.startswith("\\\\?\\") for b in bases.get("allowed_bases", [])),
         )
 
-        overview = client.call_tool("system_overview", {})
+        overview = call("system_overview", {})
         check(
             "system_overview returns cpu_count",
             not overview.get("isError") and "cpu_count" in (overview.get("structuredContent") or {}),
         )
 
-        processes = client.call_tool("top_processes", {"limit": 3})
+        processes = call("top_processes", {"limit": 3})
         process_rows = (processes.get("structuredContent") or {}).get("processes", [])
         check(
             "top_processes reports machine-normalized CPU",
             bool(process_rows) and all("cpu_percent_of_machine" in row for row in process_rows),
         )
-        compact = client.call_tool("top_processes", {"limit": 3, "compact": True})
+        compact = call("top_processes", {"limit": 3, "compact": True})
         compact_rows = (compact.get("structuredContent") or {}).get("processes", [])
         check("compact top_processes returns a ranked list", len(compact_rows) == 3, str(compact_rows))
 
@@ -190,6 +250,43 @@ def main() -> int:
             "snapshot resource omits raw trend samples",
             "trends" in snapshot_data and "samples" not in snapshot_data["trends"],
         )
+
+        grouped = call("top_processes", {"limit": 5, "group_by_name": True, "compact": True})
+        grouped_rows = (grouped.get("structuredContent") or {}).get("processes", [])
+        check(
+            "group_by_name returns process_count per name",
+            bool(grouped_rows) and all("process_count" in row for row in grouped_rows),
+        )
+
+        listeners = call("port_check", {"compact": True})
+        listener_data = listeners.get("structuredContent") or {}
+        check(
+            "port_check without ports lists listeners",
+            not listeners.get("isError") and "listening_port_count" in listener_data,
+            str(listener_data)[:300],
+        )
+
+        network = call("network_io", {"window_ms": 300})
+        network_data = network.get("structuredContent") or {}
+        check(
+            "network_io reports throughput totals",
+            not network.get("isError") and "total_received_bytes_per_sec" in network_data,
+            str(network_data)[:300],
+        )
+        disk_io = call("disk_io", {"window_ms": 300, "compact": True})
+        disk_data = disk_io.get("structuredContent") or {}
+        check(
+            "disk_io reports read/write totals",
+            not disk_io.get("isError") and "total_written_bytes_per_sec" in disk_data,
+            str(disk_data)[:300],
+        )
+        bad_window = client.call_tool("network_io", {"window_ms": 1})
+        check(
+            "out-of-range window is a structured INVALID_WINDOW error",
+            (bad_window.get("structuredContent") or {}).get("error_code") == "INVALID_WINDOW",
+        )
+        call("disk_usage", {})
+        call("gpu_telemetry", {"compact": True})
 
         bad_ports = client.call_tool("port_check", {"ports": []})
         check(
@@ -214,12 +311,30 @@ def main() -> int:
         )
 
         if (ROOT / ".git").exists():
-            repo = client.call_tool("repo_status", {"path": "."})
+            repo = call("repo_status", {"path": "."})
             check(
                 "repo_status '.' inspects this repository",
                 not repo.get("isError") and "dirty_file_count" in (repo.get("structuredContent") or {}),
                 str(repo.get("structuredContent")),
             )
+        if (ROOT / ".git").exists():
+            pulse = call("workspace_pulse", {"path": ".", "extra_caches": ["scripts"]})
+            pulse_data = pulse.get("structuredContent") or {}
+            check(
+                "workspace_pulse sizes extra_caches folders",
+                (pulse_data.get("build_caches") or {}).get("scripts", {}).get("exists") is True,
+                str(pulse_data)[:300],
+            )
+        bad_cache = client.call_tool("workspace_pulse", {"path": ".", "extra_caches": ["../x"]})
+        check(
+            "path-like extra_caches is a structured INVALID_CACHE_NAME error",
+            (bad_cache.get("structuredContent") or {}).get("error_code") == "INVALID_CACHE_NAME",
+        )
+        check(
+            "successful results match each tool's outputSchema",
+            not schema_failures,
+            "; ".join(schema_failures[:5]),
+        )
     except AssertionError as error:
         check("protocol exchange", False, str(error))
     finally:

@@ -9,7 +9,9 @@ text, to decide what to do. Retry at most once, and only where the table says so
 | Code | Tool(s) | Cause | Recovery |
 | --- | --- | --- | --- |
 | `INVALID_LIMIT` | `top_processes` | `limit` outside 1–100. | Clamp to 1–100 (10 is a good default) and retry. |
-| `INVALID_PORTS` | `port_check` | Empty `ports` list or more than 64 ports. | Send 1–64 ports; split larger sets across calls. |
+| `INVALID_PORTS` | `port_check` | Empty `ports` list or more than 64 ports. | Send 1–64 ports, split larger sets across calls, or omit `ports` to list every listener. |
+| `INVALID_WINDOW` | `network_io`, `disk_io` | `window_ms` outside 100–5000. | Use the default (omit it) or a value in range and retry. |
+| `INVALID_CACHE_NAME` | `workspace_pulse` | An `extra_caches` entry is not a plain folder name (contains `/`, `\`, `:`, `..`) or more than 16 were given. | Pass top-level folder names only, for example `["out", "coverage"]`. |
 | `INVALID_PATH` | `repo_status`, `workspace_pulse`, `pre_push_check`, `sys://repositories/{path}` | Empty, absolute, or `..`/root-prefixed path. | Convert to a path relative to an allowed base (read `sys://config/allowed-bases`); use `.` for the base itself. |
 | `PATH_NOT_ALLOWED` | same as above | Relative path does not resolve to an existing directory under any allowed base. The message names the base folders. | Read `sys://config/allowed-bases`, recompute the relative path once. If it still fails, tell the user the repo is outside the allowlist and how to add it (`--allow-dir`, or `SYS_PULSE_ALLOWED_BASES` in `.mcp.json`). Do not keep guessing. |
 
@@ -35,6 +37,8 @@ tool schema (`sort` is `cpu` or `memory`).
 | `PROCESS_INSPECTION_FAILED` | `top_processes` | Report; continue with other tools. |
 | `PORT_LOOKUP_FAILED` | `port_check` | The OS socket table could not be read. Suggest the user run an elevated shell or `netstat -ano` themselves. |
 | `DISK_INSPECTION_FAILED` | `disk_usage` | Report; continue with other tools. |
+| `NETWORK_INSPECTION_FAILED` | `network_io` | Report; fall back to `top_processes` to find likely network users. |
+| `DISK_IO_INSPECTION_FAILED` | `disk_io` | Report; `disk_usage` still shows free space. |
 
 ## Non-error signals worth explaining
 
@@ -47,6 +51,11 @@ tool schema (`sort` is `cpu` or `memory`).
 - `repo_status` / `workspace_pulse` with `branch: null`: detached HEAD.
 - `sys://telemetry/trends` with `sample_count: 0`: the server just started; there is
   no history yet.
+- `port_check` listing with `truncated: true`: more than 256 listeners exist; query
+  specific ports for the rest.
+- `network_io` / `disk_io` rates of 0 on an otherwise busy machine: some virtual
+  disks and interfaces report no counters (common on Windows partitions sharing a
+  physical disk); say the counter is unavailable rather than "idle".
 
 ## Resource read errors
 

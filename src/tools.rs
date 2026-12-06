@@ -4,6 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, Output},
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use rmcp::{
@@ -21,13 +22,32 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::telemetry::{ProcessSort, SampleHistory, TelemetryProvider, rank_processes};
+use crate::{
+    schemas,
+    telemetry::{ProcessSort, SampleHistory, TelemetryProvider, rank_processes},
+};
 
 const ALLOWED_BASES_ENV: &str = "SYS_PULSE_ALLOWED_BASES";
 const DEFAULT_PROCESS_LIMIT: usize = 10;
 const MAX_PROCESS_LIMIT: usize = 100;
 const MAX_PORTS_PER_REQUEST: usize = 64;
-const WORKSPACE_CACHES: [&str; 4] = ["target", "node_modules", ".venv", "dist"];
+/// Upper bound on ports returned when listing every listener.
+const MAX_LISTED_PORTS: usize = 256;
+const DEFAULT_IO_WINDOW_MS: u64 = 1_000;
+const MIN_IO_WINDOW_MS: u64 = 100;
+const MAX_IO_WINDOW_MS: u64 = 5_000;
+const MAX_EXTRA_CACHES: usize = 16;
+const DEFAULT_WORKSPACE_CACHES: [&str; 9] = [
+    "target",
+    "node_modules",
+    ".venv",
+    "dist",
+    ".next",
+    "build",
+    "__pycache__",
+    ".gradle",
+    ".turbo",
+];
 const ALLOWED_BASES_URI: &str = "sys://config/allowed-bases";
 
 /// Empty input for the system overview tool.
@@ -68,15 +88,18 @@ pub struct TopProcessesInput {
     pub limit: Option<usize>,
     /// Sort by `cpu` or `memory`. Defaults to `cpu`.
     pub sort: Option<ProcessSort>,
-    /// Return a token-efficient summary instead of process details.
+    /// Return the ranked list with only pid (or process_count), name, and the sort metric.
     pub compact: Option<bool>,
+    /// Sum processes that share an executable name (for example 30 browser processes)
+    /// into one entry with process_count and up to 10 pids.
+    pub group_by_name: Option<bool>,
 }
 
 /// Input for checking local TCP listening ports.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PortCheckInput {
-    /// TCP ports to check. A request may include at most 64 ports.
-    pub ports: Vec<u16>,
+    /// TCP ports to check (1 to 64). Omit to list every listening TCP port.
+    pub ports: Option<Vec<u16>>,
     /// Return only port states and owner PIDs, omitting process command lines.
     pub compact: Option<bool>,
 }
@@ -94,6 +117,30 @@ pub struct WorkspacePulseInput {
     /// Repository path relative to an allowed base directory.
     pub path: String,
     /// Return cache totals rather than per-cache directory details.
+    pub compact: Option<bool>,
+    /// Extra top-level folder names to size in addition to the defaults (target,
+    /// node_modules, .venv, dist, .next, build, __pycache__, .gradle, .turbo). Plain
+    /// names only, at most 16.
+    pub extra_caches: Option<Vec<String>>,
+}
+
+/// Input for measuring network throughput.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NetworkIoInput {
+    /// Measurement window in milliseconds, 100 to 5000. Defaults to 1000.
+    pub window_ms: Option<u64>,
+    /// Include interfaces that have never sent or received traffic.
+    pub include_idle: Option<bool>,
+    /// Return only machine-wide totals and the active interface count.
+    pub compact: Option<bool>,
+}
+
+/// Input for measuring disk read/write throughput.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DiskIoInput {
+    /// Measurement window in milliseconds, 100 to 5000. Defaults to 1000.
+    pub window_ms: Option<u64>,
+    /// Return only machine-wide read and write totals.
     pub compact: Option<bool>,
 }
 
@@ -169,7 +216,8 @@ impl SysPulseServer {
     /// Report CPU, memory, operating system, and uptime details.
     #[tool(
         description = "Return a single current reading of CPU count and usage, total and available RAM, OS details, host name, and uptime. Use as the first check for slowness or memory pressure; for sustained load read the sys://telemetry/trends resource instead of calling this repeatedly.",
-        annotations(read_only_hint = true, destructive_hint = false)
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::system_overview()
     )]
     async fn system_overview(
         &self,
@@ -187,8 +235,9 @@ impl SysPulseServer {
 
     /// List top processes, sorted by CPU or resident memory.
     #[tool(
-        description = "List the busiest local processes sorted by `cpu` (default) or `memory`, limit 1 to 100 (default 10). Use to find what is consuming CPU or RAM. Each entry has cpu_usage_percent (percent of one core, can exceed 100) and cpu_percent_of_machine (0 to 100 across all cores). compact=true returns the same ranked list with only pid, name, and the sort metric.",
-        annotations(read_only_hint = true, destructive_hint = false)
+        description = "List the busiest local processes sorted by `cpu` (default) or `memory`, limit 1 to 100 (default 10). Use to find what is consuming CPU or RAM. Each entry has cpu_usage_percent (percent of one core, can exceed 100) and cpu_percent_of_machine (0 to 100 across all cores). group_by_name=true sums processes sharing a name (browsers, language servers). compact=true keeps the ranked list with only pid or process_count, name, and the sort metric.",
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::top_processes()
     )]
     async fn top_processes(
         &self,
@@ -203,13 +252,15 @@ impl SysPulseServer {
         }
 
         let sort = input.sort.unwrap_or_default();
+        let group_by_name = input.group_by_name.unwrap_or(false);
         let provider = Arc::clone(&self.provider);
         match run_blocking(move || provider.processes()).await {
             Ok(snapshot) => {
                 let result = json!({
                     "sort": sort,
+                    "group_by_name": group_by_name,
                     "logical_cpus": snapshot.logical_cpus,
-                    "processes": rank_processes(&snapshot, limit, sort),
+                    "processes": rank_processes(&snapshot, limit, sort, group_by_name),
                 });
                 CallToolResult::structured(if input.compact.unwrap_or(false) {
                     compact_process_result(&result)
@@ -226,21 +277,33 @@ impl SysPulseServer {
 
     /// Report which local processes own listening TCP sockets on the requested ports.
     #[tool(
-        description = "Find which local process (PID, name, command line) is listening on each requested TCP port, for IPv4 and IPv6 on any local address. Use for 'port already in use' or 'what is running on port N'. Reads the OS socket table only; it never opens connections and cannot check remote hosts. Accepts 1 to 64 ports. Owner details may require elevated permissions. Secret-looking values in command lines (tokens, passwords, URL credentials) are masked.",
-        annotations(read_only_hint = true, destructive_hint = false)
+        description = "Find which local process (PID, name, command line) is listening on each requested TCP port, for IPv4 and IPv6 on any local address, with the bound local_addresses (127.0.0.1 = local only, 0.0.0.0 or :: = all interfaces). Omit ports to list every listening port (up to 256). Use for 'port already in use', 'what is running on port N', or 'what ports are open'. Reads the OS socket table only; it never opens connections and cannot check remote hosts. Owner details may require elevated permissions. Secret-looking values in command lines are masked.",
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::port_check()
     )]
     async fn port_check(&self, Parameters(input): Parameters<PortCheckInput>) -> CallToolResult {
-        if input.ports.is_empty() || input.ports.len() > MAX_PORTS_PER_REQUEST {
+        if let Some(ports) = &input.ports
+            && (ports.is_empty() || ports.len() > MAX_PORTS_PER_REQUEST)
+        {
             return CallToolResult::structured_error(json!({
                 "error_code": "INVALID_PORTS",
-                "message": format!("Provide 1 to {MAX_PORTS_PER_REQUEST} TCP ports."),
+                "message": format!(
+                    "Provide 1 to {MAX_PORTS_PER_REQUEST} TCP ports, or omit ports to list every listener."
+                ),
             }));
         }
         let provider = Arc::clone(&self.provider);
-        let ports = input.ports;
-        match run_blocking(move || provider.port_owners(&ports)).await {
-            Ok(ports) => {
-                let result = json!({ "ports": ports });
+        let list_all = input.ports.is_none();
+        let requested = input.ports;
+        match run_blocking(move || provider.port_owners(requested.as_deref())).await {
+            Ok(mut ports) => {
+                let mut result = json!({});
+                if list_all {
+                    result["listening_port_count"] = json!(ports.len());
+                    result["truncated"] = json!(ports.len() > MAX_LISTED_PORTS);
+                    ports.truncate(MAX_LISTED_PORTS);
+                }
+                result["ports"] = json!(ports);
                 CallToolResult::structured(if input.compact.unwrap_or(false) {
                     compact_port_result(&result)
                 } else {
@@ -257,7 +320,8 @@ impl SysPulseServer {
     /// Return NVIDIA GPU metrics when NVML and a compatible device are available.
     #[tool(
         description = "Return NVIDIA GPU name, VRAM usage, temperature, and utilization via NVML. Use only for GPU-bound workloads (ML training, rendering, games) or VRAM questions. Returns GPU_TELEMETRY_UNAVAILABLE on machines without an NVIDIA GPU or driver; do not retry.",
-        annotations(read_only_hint = true, destructive_hint = false)
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::gpu_telemetry()
     )]
     async fn gpu_telemetry(
         &self,
@@ -280,16 +344,28 @@ impl SysPulseServer {
 
     /// Summarize repository status and common build-cache disk usage.
     #[tool(
-        description = "Report Git branch, dirty-file count, commits ahead of the upstream, and sizes of the target, node_modules, .venv, and dist folders for a repository beneath an allowed base. Use for 'ready to push?' or 'how big are my build caches'. Slower than repo_status because it walks cache folders; prefer compact=true. path is relative to an allowed base (see sys://config/allowed-bases).",
-        annotations(read_only_hint = true, destructive_hint = false)
+        description = "Report Git branch, dirty-file count, commits ahead of the upstream, and sizes of top-level build-cache folders (target, node_modules, .venv, dist, .next, build, __pycache__, .gradle, .turbo, plus any extra_caches names) for a repository beneath an allowed base. Use for 'ready to push?' or 'how big are my build caches'. Slower than repo_status because it walks cache folders; prefer compact=true. path is relative to an allowed base (see sys://config/allowed-bases).",
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::workspace_pulse()
     )]
     async fn workspace_pulse(
         &self,
         Parameters(input): Parameters<WorkspacePulseInput>,
     ) -> CallToolResult {
+        let caches = match cache_names(input.extra_caches.as_deref()) {
+            Ok(caches) => caches,
+            Err(error) => {
+                return CallToolResult::structured_error(json!({
+                    "error_code": error.code,
+                    "message": error.message,
+                }));
+            }
+        };
         let bases = self.allowed_bases.clone();
         let compact = input.compact.unwrap_or(false);
-        match run_repo_task(move || workspace_pulse_data(&input.path, &bases, compact)).await {
+        match run_repo_task(move || workspace_pulse_data(&input.path, &bases, compact, &caches))
+            .await
+        {
             Ok(result) => CallToolResult::structured(result),
             Err(error) => CallToolResult::structured_error(json!({
                 "error_code": error.code,
@@ -301,7 +377,8 @@ impl SysPulseServer {
     /// List mounted disks and their capacity.
     #[tool(
         description = "List mounted disks and partitions with filesystem, mount point, total bytes, and available bytes. Use for low-disk-space questions or slow installs and saves.",
-        annotations(read_only_hint = true, destructive_hint = false)
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::disk_usage()
     )]
     async fn disk_usage(&self, Parameters(_input): Parameters<DiskUsageInput>) -> CallToolResult {
         let provider = Arc::clone(&self.provider);
@@ -317,7 +394,8 @@ impl SysPulseServer {
     /// Return the current branch, dirty-file count, and latest commit for a repository.
     #[tool(
         description = "Return the current branch, dirty-file count, and latest commit for a Git repository beneath an allowed base. Fast; use when only branch and working-tree state matter (use workspace_pulse for unpushed commits and cache sizes). path is relative to an allowed base (see sys://config/allowed-bases), or \".\" for the base itself; absolute paths and .. are rejected.",
-        annotations(read_only_hint = true, destructive_hint = false)
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::repo_status()
     )]
     async fn repo_status(&self, Parameters(input): Parameters<RepoStatusInput>) -> CallToolResult {
         let bases = self.allowed_bases.clone();
@@ -326,6 +404,57 @@ impl SysPulseServer {
             Err(error) => CallToolResult::structured_error(json!({
                 "error_code": error.code,
                 "message": error.message,
+            })),
+        }
+    }
+
+    /// Measure per-interface network throughput over a short window.
+    #[tool(
+        description = "Measure network throughput per interface over a short window (default 1000 ms, 100 to 5000): bytes per second received and transmitted, plus totals since boot. Use when slowness may be network-bound (downloads, sync clients, a chatty process) or to check whether anything is using the network. Idle interfaces are hidden unless include_idle=true; compact=true returns only machine-wide totals. Blocks for the window length.",
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::network_io()
+    )]
+    async fn network_io(&self, Parameters(input): Parameters<NetworkIoInput>) -> CallToolResult {
+        let window = match io_window(input.window_ms) {
+            Ok(window) => window,
+            Err(result) => return result,
+        };
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.network_io(window)).await {
+            Ok(interfaces) => CallToolResult::structured(network_io_result(
+                interfaces,
+                window,
+                input.include_idle.unwrap_or(false),
+                input.compact.unwrap_or(false),
+            )),
+            Err(message) => CallToolResult::structured_error(json!({
+                "error_code": "NETWORK_INSPECTION_FAILED",
+                "message": message,
+            })),
+        }
+    }
+
+    /// Measure per-disk read and write throughput over a short window.
+    #[tool(
+        description = "Measure disk read and write throughput per mounted disk over a short window (default 1000 ms, 100 to 5000), plus totals since boot. Use when slowness may be disk-bound (builds, installs, indexing, swapping) after system_overview shows CPU and memory are not the cause. compact=true returns only machine-wide totals. Blocks for the window length.",
+        annotations(read_only_hint = true, destructive_hint = false),
+        output_schema = schemas::disk_io()
+    )]
+    async fn disk_io(&self, Parameters(input): Parameters<DiskIoInput>) -> CallToolResult {
+        let window = match io_window(input.window_ms) {
+            Ok(window) => window,
+            Err(result) => return result,
+        };
+        let provider = Arc::clone(&self.provider);
+        match run_blocking(move || provider.disk_io(window)).await {
+            Ok(disks) => CallToolResult::structured(disk_io_result(
+                disks,
+                window,
+                input.compact.unwrap_or(false),
+            )),
+            Err(message) => CallToolResult::structured_error(json!({
+                "error_code": "DISK_IO_INSPECTION_FAILED",
+                "message": message,
             })),
         }
     }
@@ -416,8 +545,9 @@ impl ServerHandler for SysPulseServer {
              system or contacts remote hosts. Repository tools take a path relative to an \
              allowed base; read sys://config/allowed-bases if unsure, and use \".\" for a base \
              that is itself the repository. For sustained slowness read sys://telemetry/trends \
-             rather than sampling system_overview repeatedly. Prefer compact=true on port_check, \
-             gpu_telemetry, and workspace_pulse.",
+             rather than sampling system_overview repeatedly; use network_io and disk_io when \
+             slowness may be I/O-bound. Prefer compact=true on top_processes, port_check, \
+             gpu_telemetry, workspace_pulse, network_io, and disk_io.",
         )
     }
 
@@ -580,7 +710,11 @@ fn compact_process_result(result: &Value) -> Value {
                 .iter()
                 .map(|process| {
                     let mut entry = serde_json::Map::new();
-                    entry.insert("pid".to_owned(), process["pid"].clone());
+                    for key in ["pid", "process_count"] {
+                        if let Some(value) = process.get(key) {
+                            entry.insert(key.to_owned(), value.clone());
+                        }
+                    }
                     entry.insert("name".to_owned(), process["name"].clone());
                     entry.insert(metric.to_owned(), process[metric].clone());
                     Value::Object(entry)
@@ -596,9 +730,101 @@ fn compact_process_result(result: &Value) -> Value {
     })
 }
 
+fn io_window(window_ms: Option<u64>) -> Result<Duration, CallToolResult> {
+    let window_ms = window_ms.unwrap_or(DEFAULT_IO_WINDOW_MS);
+    if !(MIN_IO_WINDOW_MS..=MAX_IO_WINDOW_MS).contains(&window_ms) {
+        return Err(CallToolResult::structured_error(json!({
+            "error_code": "INVALID_WINDOW",
+            "message": format!(
+                "window_ms must be between {MIN_IO_WINDOW_MS} and {MAX_IO_WINDOW_MS}."
+            ),
+        })));
+    }
+    Ok(Duration::from_millis(window_ms))
+}
+
+fn sum_field(entries: &[Value], field: &str) -> f64 {
+    let total = entries
+        .iter()
+        .filter_map(|entry| entry[field].as_f64())
+        .sum::<f64>();
+    (total * 100.0).round() / 100.0
+}
+
+fn network_io_result(
+    interfaces: Vec<Value>,
+    window: Duration,
+    include_idle: bool,
+    compact: bool,
+) -> Value {
+    let is_active = |interface: &Value| {
+        interface["total_received_bytes"].as_u64().unwrap_or(0) > 0
+            || interface["total_transmitted_bytes"].as_u64().unwrap_or(0) > 0
+    };
+    let active_interface_count = interfaces.iter().filter(|entry| is_active(entry)).count();
+    let interfaces: Vec<Value> = interfaces
+        .into_iter()
+        .filter(|entry| include_idle || is_active(entry))
+        .collect();
+    let mut result = json!({
+        "window_ms": window.as_millis() as u64,
+        "total_received_bytes_per_sec": sum_field(&interfaces, "received_bytes_per_sec"),
+        "total_transmitted_bytes_per_sec": sum_field(&interfaces, "transmitted_bytes_per_sec"),
+        "active_interface_count": active_interface_count,
+    });
+    if !compact {
+        result["interfaces"] = json!(interfaces);
+    }
+    result
+}
+
+fn disk_io_result(disks: Vec<Value>, window: Duration, compact: bool) -> Value {
+    let mut result = json!({
+        "window_ms": window.as_millis() as u64,
+        "total_read_bytes_per_sec": sum_field(&disks, "read_bytes_per_sec"),
+        "total_written_bytes_per_sec": sum_field(&disks, "written_bytes_per_sec"),
+    });
+    if !compact {
+        result["disks"] = json!(disks);
+    }
+    result
+}
+
+/// Default cache folders plus validated, de-duplicated extra names.
+fn cache_names(extra: Option<&[String]>) -> Result<Vec<String>, RepoStatusError> {
+    let extra = extra.unwrap_or_default();
+    if extra.len() > MAX_EXTRA_CACHES {
+        return Err(RepoStatusError::new(
+            "INVALID_CACHE_NAME",
+            format!("Provide at most {MAX_EXTRA_CACHES} extra_caches names."),
+        ));
+    }
+    let mut names: Vec<String> = DEFAULT_WORKSPACE_CACHES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    for name in extra {
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && name != "."
+            && name != ".."
+            && !name.contains(['/', '\\', ':']);
+        if !valid {
+            return Err(RepoStatusError::new(
+                "INVALID_CACHE_NAME",
+                format!("extra_caches entry {name:?} must be a plain top-level folder name."),
+            ));
+        }
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
 fn compact_port_result(result: &Value) -> Value {
     let ports = result["ports"].as_array().cloned().unwrap_or_default();
-    json!({
+    let mut compact = json!({
         "ports": ports.iter().map(|port| json!({
             "port": port["port"],
             "listening": port["listening"],
@@ -608,7 +834,13 @@ fn compact_port_result(result: &Value) -> Value {
                 .collect::<Vec<_>>(),
             "attribution_available": port["attribution_available"],
         })).collect::<Vec<_>>(),
-    })
+    });
+    for key in ["listening_port_count", "truncated"] {
+        if let Some(value) = result.get(key) {
+            compact[key] = value.clone();
+        }
+    }
+    compact
 }
 
 fn compact_gpu_result(result: &Value) -> Value {
@@ -627,6 +859,7 @@ fn workspace_pulse_data(
     requested_path: &str,
     bases: &[PathBuf],
     compact: bool,
+    cache_names: &[String],
 ) -> Result<Value, RepoStatusError> {
     let repository = resolve_repo_path(requested_path, bases)?;
     let mut status = inspect_repo_at(&repository)?;
@@ -652,7 +885,7 @@ fn workspace_pulse_data(
         (None, Some("not_configured".to_owned()))
     };
 
-    let caches = workspace_cache_sizes(&repository)?;
+    let caches = workspace_cache_sizes(&repository, cache_names)?;
     let cache_total_bytes = caches
         .values()
         .filter_map(|cache| cache["size_bytes"].as_u64())
@@ -678,8 +911,11 @@ fn workspace_pulse_data(
     }
 }
 
-fn workspace_cache_sizes(repository: &Path) -> Result<BTreeMap<String, Value>, RepoStatusError> {
-    WORKSPACE_CACHES
+fn workspace_cache_sizes(
+    repository: &Path,
+    cache_names: &[String],
+) -> Result<BTreeMap<String, Value>, RepoStatusError> {
+    cache_names
         .iter()
         .map(|name| {
             let path = repository.join(name);
@@ -687,7 +923,7 @@ fn workspace_cache_sizes(repository: &Path) -> Result<BTreeMap<String, Value>, R
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     let size = directory_size_without_symlinks(&path)?;
                     Ok((
-                        (*name).to_owned(),
+                        name.clone(),
                         json!({
                             "exists": true,
                             "size_bytes": size,
@@ -695,14 +931,14 @@ fn workspace_cache_sizes(repository: &Path) -> Result<BTreeMap<String, Value>, R
                     ))
                 }
                 Ok(_) => Ok((
-                    (*name).to_owned(),
+                    name.clone(),
                     json!({
                         "exists": false,
                         "size_bytes": 0,
                     }),
                 )),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((
-                    (*name).to_owned(),
+                    name.clone(),
                     json!({
                         "exists": false,
                         "size_bytes": 0,
@@ -1136,6 +1372,7 @@ mod tests {
                 limit: Some(1),
                 sort: Some(ProcessSort::Cpu),
                 compact: Some(false),
+                group_by_name: None,
             }))
             .await;
         let process_data = processes
@@ -1151,6 +1388,7 @@ mod tests {
                 limit: Some(3),
                 sort: Some(ProcessSort::Memory),
                 compact: Some(true),
+                group_by_name: None,
             }))
             .await
             .structured_content
@@ -1161,7 +1399,7 @@ mod tests {
 
         let ports = server
             .port_check(Parameters(super::PortCheckInput {
-                ports: vec![8080, 9000],
+                ports: Some(vec![8080, 9000]),
                 compact: Some(true),
             }))
             .await;
@@ -1180,7 +1418,7 @@ mod tests {
         for ports in [Vec::new(), vec![1; 65]] {
             let result = server
                 .port_check(Parameters(super::PortCheckInput {
-                    ports,
+                    ports: Some(ports),
                     compact: None,
                 }))
                 .await;
@@ -1201,6 +1439,14 @@ mod tests {
 
         assert_eq!(result["ports"][0]["owner_pids"][0], 7);
         assert!(result["ports"][0].get("owners").is_none());
+
+        let listing = compact_port_result(&json!({
+            "listening_port_count": 300,
+            "truncated": true,
+            "ports": [],
+        }));
+        assert_eq!(listing["listening_port_count"], 300);
+        assert_eq!(listing["truncated"], true);
     }
 
     #[test]
@@ -1240,7 +1486,13 @@ mod tests {
         fs::write(target.join("nested").join("two.bin"), [0; 5])
             .expect("nested cache file written");
 
-        let sizes = workspace_cache_sizes(&root).expect("cache sizes inspected");
+        let names =
+            super::cache_names(Some(&["custom-cache".to_owned()][..])).expect("valid names");
+        fs::create_dir_all(root.join("custom-cache")).expect("custom cache created");
+        fs::write(root.join("custom-cache").join("data.bin"), [0; 2]).expect("custom file");
+        let sizes = workspace_cache_sizes(&root, &names).expect("cache sizes inspected");
+        assert_eq!(sizes["custom-cache"]["size_bytes"], 2);
+        assert_eq!(sizes[".next"]["exists"], false);
         assert_eq!(sizes["target"]["exists"], true);
         assert_eq!(sizes["target"]["size_bytes"], 8);
         assert_eq!(sizes["node_modules"]["exists"], false);
@@ -1277,5 +1529,116 @@ mod tests {
         }));
         assert_eq!(gpu_result["gpu_count"], 1);
         assert!(gpu_result["gpus"][0].get("vram_used_bytes").is_none());
+    }
+
+    fn mock_server() -> SysPulseServer {
+        SysPulseServer::with_mock_provider(vec![
+            std::env::current_dir().expect("current directory should be available"),
+        ])
+        .expect("mock-backed server should initialize")
+    }
+
+    #[tokio::test]
+    async fn grouped_top_processes_sum_same_named_processes() {
+        let result = mock_server()
+            .top_processes(Parameters(TopProcessesInput {
+                limit: Some(5),
+                sort: Some(ProcessSort::Memory),
+                compact: Some(true),
+                group_by_name: Some(true),
+            }))
+            .await
+            .structured_content
+            .expect("structured result");
+        assert_eq!(result["processes"][0]["name"], "mock-worker");
+        assert_eq!(result["processes"][0]["process_count"], 2);
+        assert_eq!(result["processes"][0]["memory_bytes"], 5120);
+        assert!(result["processes"][0].get("pid").is_none());
+    }
+
+    #[tokio::test]
+    async fn port_check_without_ports_lists_every_listener() {
+        let result = mock_server()
+            .port_check(Parameters(super::PortCheckInput {
+                ports: None,
+                compact: None,
+            }))
+            .await
+            .structured_content
+            .expect("structured result");
+        assert_eq!(result["listening_port_count"], 1);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["ports"][0]["port"], 8080);
+        assert_eq!(result["ports"][0]["local_addresses"][0], "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn network_io_hides_idle_interfaces_and_sums_rates() {
+        let server = mock_server();
+        let result = server
+            .network_io(Parameters(super::NetworkIoInput {
+                window_ms: Some(100),
+                include_idle: None,
+                compact: None,
+            }))
+            .await
+            .structured_content
+            .expect("structured result");
+        assert_eq!(
+            result["interfaces"].as_array().expect("interfaces").len(),
+            1
+        );
+        assert_eq!(result["total_received_bytes_per_sec"], 2048.0);
+        assert_eq!(result["active_interface_count"], 1);
+
+        let invalid = server
+            .network_io(Parameters(super::NetworkIoInput {
+                window_ms: Some(10),
+                include_idle: None,
+                compact: None,
+            }))
+            .await;
+        assert_eq!(invalid.is_error, Some(true));
+        assert_eq!(
+            invalid.structured_content.expect("error")["error_code"],
+            "INVALID_WINDOW"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_disk_io_returns_only_totals() {
+        let result = mock_server()
+            .disk_io(Parameters(super::DiskIoInput {
+                window_ms: None,
+                compact: Some(true),
+            }))
+            .await
+            .structured_content
+            .expect("structured result");
+        assert_eq!(result["total_read_bytes_per_sec"], 4096.0);
+        assert_eq!(result["window_ms"], 1000);
+        assert!(result.get("disks").is_none());
+    }
+
+    #[test]
+    fn cache_names_reject_paths_and_deduplicate_defaults() {
+        for bad in ["../up", "a/b", "C:", "", ".."] {
+            let error = super::cache_names(Some(&[bad.to_owned()][..])).expect_err("invalid name");
+            assert_eq!(error.code, "INVALID_CACHE_NAME");
+        }
+        let names = super::cache_names(Some(&["target".to_owned(), "out".to_owned()][..]))
+            .expect("valid names");
+        assert_eq!(names.iter().filter(|name| *name == "target").count(), 1);
+        assert!(names.contains(&"out".to_owned()));
+    }
+
+    #[test]
+    fn every_tool_advertises_an_object_output_schema() {
+        let tools = mock_server().tool_router.list_all();
+        assert_eq!(tools.len(), 9);
+        for tool in tools {
+            let schema = tool.output_schema.expect("output schema");
+            assert_eq!(schema["type"], "object", "{}", tool.name);
+        }
     }
 }

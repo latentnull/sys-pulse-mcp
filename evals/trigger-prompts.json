@@ -10,7 +10,9 @@
       "Am I running out of disk space?",
       "Is this repo clean and ready to push?",
       "How much VRAM is my training run using?",
-      "Is memory usage creeping up over time on this box?"
+      "Is memory usage creeping up over time on this box?",
+      "Which ports are open on my machine and is anything exposed to the network?",
+      "Is something hogging my disk or network right now?"
     ],
     "should_not_trigger": [
       "Kill the process on port 3000.",

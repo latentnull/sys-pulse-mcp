@@ -53,17 +53,20 @@ Tracing output is configured to stderr.
 
 ## MCP tools
 
-All tools are read-only and use object-shaped JSON input schemas.
+All tools are read-only, use object-shaped JSON input schemas, and advertise an
+MCP `outputSchema` describing their structured result (`src/schemas.rs`).
 
 | Tool | Input | Result |
 | --- | --- | --- |
 | `system_overview` | `{}` | CPU count and usage, total/available RAM, OS details, host name, and uptime. |
 | `disk_usage` | `{}` | Mounted disks with filesystem, mount point, and total/available bytes. |
 | `repo_status` | `{"path":"relative/repo"}` | Canonical path, branch, dirty-file count, and latest commit summary. |
-| `top_processes` | `{"limit":10,"sort":"cpu","compact":true}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. Each entry has per-core `cpu_usage_percent` and machine-wide `cpu_percent_of_machine`. `compact` keeps the ranked list with only pid, name, and the sort metric. |
-| `port_check` | `{"ports":[80,443],"compact":true}` | Listening state and owning process for requested local TCP ports (IPv4 and IPv6, any local address). Secret-looking command-line values are masked. `compact` omits names and command lines. |
+| `top_processes` | `{"limit":10,"sort":"cpu","group_by_name":true,"compact":true}` | Up to 100 processes, ordered by `cpu` or `memory`; limit defaults to 10. Each entry has per-core `cpu_usage_percent` and machine-wide `cpu_percent_of_machine`. `group_by_name` sums same-named processes. `compact` keeps the ranked list with only pid or process count, name, and the sort metric. |
+| `port_check` | `{"ports":[80,443],"compact":true}` | Listening state, bound local addresses, and owning process for requested local TCP ports (IPv4 and IPv6). Omit `ports` to list every listener (up to 256). Secret-looking command-line values are masked. `compact` omits names, addresses, and command lines. |
 | `gpu_telemetry` | `{"compact":true}` | NVIDIA GPU name, VRAM, temperature, and utilization using NVML. `compact` returns a short per-device summary. |
-| `workspace_pulse` | `{"path":"relative/repo","compact":true}` | Allowlisted Git status, unpushed count when an upstream is configured, and sizes of common build caches. |
+| `workspace_pulse` | `{"path":"relative/repo","extra_caches":["out"],"compact":true}` | Allowlisted Git status, unpushed count when an upstream is configured, and sizes of top-level build caches (`target`, `node_modules`, `.venv`, `dist`, `.next`, `build`, `__pycache__`, `.gradle`, `.turbo`, plus `extra_caches`). |
+| `network_io` | `{"window_ms":1000,"compact":true}` | Per-interface receive/transmit bytes per second over a 100–5000 ms window, plus totals since boot. Idle interfaces hidden unless `include_idle`. |
+| `disk_io` | `{"window_ms":1000,"compact":true}` | Per-disk read/write bytes per second over a 100–5000 ms window, plus totals since boot. |
 
 `port_check` inspects local listening sockets and their owners; it does not
 probe remote hosts. At most 64 ports may be requested per call. If the operating
@@ -75,8 +78,10 @@ tool-level errors instead of failing the MCP protocol request.
 
 `workspace_pulse` reports Git branch and dirty state, the number of commits
 ahead of the configured upstream (or an explicit unconfigured status), and
-sizes for `target`, `node_modules`, `.venv`, and `dist`. It only inspects these
-directories and does not execute arbitrary shell commands or follow symlinks.
+sizes for the default cache folders plus any validated `extra_caches` names. It
+only inspects those top-level directories and does not execute arbitrary shell
+commands or follow symlinks. `network_io` and `disk_io` sleep for the requested
+window on the blocking pool, so they never stall other requests.
 
 ## MCP resources
 

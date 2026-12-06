@@ -1,6 +1,6 @@
 ---
 name: sys-pulse-diagnostics
-description: Diagnose the local machine and local Git repos with the read-only sys-pulse MCP server (CPU, memory, swap, disk, processes, listening ports, NVIDIA GPU, repo and build-cache status). Use when the user asks why their computer, build, or app is slow or hanging, what is eating CPU, RAM, disk, or VRAM, what process is using or holding a port (for example "port 3000 already in use"), how much space target, node_modules, .venv, or dist take, or whether a repo is clean and ready to push. Do not use for remote hosts or URLs, cloud or container metrics, killing or changing processes, freeing disk space, or running git commands that modify a repo; these tools only observe.
+description: Diagnose the local machine and local Git repos with the read-only sys-pulse MCP server (CPU, memory, swap, disk space and disk I/O, network throughput, processes, listening ports, NVIDIA GPU, repo and build-cache status). Use when the user asks why their computer, build, or app is slow or hanging, what is eating CPU, RAM, disk, network, or VRAM, what process is using or holding a port (for example "port 3000 already in use") or which ports are open, how much space build caches like target or node_modules take, or whether a repo is clean and ready to push. Do not use for remote hosts or URLs, cloud or container metrics, killing or changing processes, freeing disk space, or running git commands that modify a repo; these tools only observe.
 ---
 
 # sys-pulse diagnostics
@@ -15,7 +15,7 @@ themselves come from the server; do not restate them to the user.
   "delete `target/`", recommend it and let the user decide; do not run it via shell
   unless they ask.
 - **Start compact.** Pass `"compact": true` to `top_processes`, `port_check`,
-  `gpu_telemetry`, and `workspace_pulse` first. Re-call without it only when you need
+  `gpu_telemetry`, `workspace_pulse`, `network_io`, and `disk_io` first. Re-call without it only when you need
   the omitted detail (both CPU figures, command lines, per-cache sizes, VRAM numbers).
 - **One snapshot is not a trend.** A single CPU reading can be a spike. For "it has been
   slow for a while", read the `sys://telemetry/trends` resource and look at `summary`
@@ -54,8 +54,11 @@ directory** configured on the server (`--allow-dir` / `SYS_PULSE_ALLOWED_BASES`)
 2. Read `sys://telemetry/trends` to check if load is sustained (high p95) or memory is
    growing (positive `delta_mb_per_minute`).
 3. `top_processes` with `sort: "cpu"` or `sort: "memory"`, whichever step 1–2 pointed
-   to, with `limit` 5–10 and `compact: true`.
-4. Only if it looks disk-related (low free space, slow saves or installs): `disk_usage`.
+   to, with `limit` 5–10 and `compact: true`. Add `group_by_name: true` when one app
+   runs many processes (browsers, Electron apps, language servers) so its total shows.
+4. If CPU and memory look fine, check I/O: `disk_io` (builds, installs, indexing,
+   swapping) and `network_io` (downloads, sync clients). Both block for `window_ms`
+   (default 1000). `disk_usage` covers low free space.
 5. Only if the workload is GPU-bound (ML training, games, rendering): `gpu_telemetry`.
 6. Report the top two or three suspects with numbers, plus the next check the user can
    run. The `diagnose_bottleneck` prompt packages this same flow if the client
@@ -68,7 +71,11 @@ directory** configured on the server (`--allow-dir` / `SYS_PULSE_ALLOWED_BASES`)
    `command_line` for the owner PID.
 3. If `attribution_available` is false while `listening` is true, the OS hid the
    owner; tell the user an elevated shell may be needed. Do not guess the process.
-4. This only sees local listening sockets. For "is example.com:443 reachable", say
+4. `local_addresses` shows exposure: `127.0.0.1`/`::1` is local only, `0.0.0.0`/`::`
+   accepts connections from the network.
+5. For "what ports are open?", call `port_check` with no `ports` (compact) to list every
+   listener; `truncated: true` means more than 256 were found.
+6. This only sees local listening sockets. For "is example.com:443 reachable", say
    this server can't check remote hosts.
 
 ### "Is my repo ready to push?"
@@ -85,9 +92,11 @@ directory** configured on the server (`--allow-dir` / `SYS_PULSE_ALLOWED_BASES`)
 ### "What is taking up disk space?"
 
 1. `disk_usage` for free space per mount.
-2. For a project, `workspace_pulse` without `compact` lists `target`,
-   `node_modules`, `.venv`, and `dist` sizes. These are the only folders it sizes;
-   it does not scan the whole drive, so don't present it as a full breakdown.
+2. For a project, `workspace_pulse` without `compact` sizes the top-level `target`,
+   `node_modules`, `.venv`, `dist`, `.next`, `build`, `__pycache__`, `.gradle`, and
+   `.turbo` folders. Pass `extra_caches` (plain folder names, for example
+   `["out", "coverage"]`) for others. It does not scan the whole drive, so don't
+   present it as a full breakdown.
 
 ### GPU questions
 
