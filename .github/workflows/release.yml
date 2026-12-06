@@ -9,8 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  verify-version:
+    name: Verify tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Compare tag and crate version
+        run: |
+          crate_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$crate_version" != "$tag_version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
+            exit 1
+          fi
+          echo "Releasing version $crate_version"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: verify-version
     strategy:
       fail-fast: false
       matrix:
@@ -110,3 +127,24 @@ jobs:
             --title "sys-pulse-mcp $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             --verify-tag
+
+  crates-io:
+    name: Publish to crates.io
+    needs: publish
+    runs-on: ubuntu-latest
+    # Opt-in: add a CARGO_REGISTRY_TOKEN repository secret to publish on each tag.
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - name: Check out source
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        uses: actions/checkout@v4
+      - name: Install stable Rust
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        uses: dtolnay/rust-toolchain@stable
+      - name: Publish crate
+        if: env.CARGO_REGISTRY_TOKEN != ''
+        run: cargo publish --locked
+      - name: Skip without token
+        if: env.CARGO_REGISTRY_TOKEN == ''
+        run: echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io publish."

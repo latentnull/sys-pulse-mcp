@@ -81,3 +81,8 @@
 - docs(security): add `SECURITY.md` with the read-only guarantees, scope, and private vulnerability reporting.
 - docs(contributing): add `CONTRIBUTING.md` covering ground rules, checks, the tool-change checklist, and commit conventions, plus a pull request template.
 - chore(github): add bug report and feature request issue forms that route security reports to private advisories.
+- feat(cli): add `--version` / `-V` to print the version and exit without starting the MCP transport.
+- build(binstall): add `cargo binstall` metadata pointing at the GitHub Release archives.
+- ci(release): fail a release early when the tag does not match the `Cargo.toml` version.
+- ci(release): publish to crates.io after the GitHub Release when a `CARGO_REGISTRY_TOKEN` secret is set.
+- docs(readme): add a crates.io badge and `cargo install` / `cargo binstall` install instructions.

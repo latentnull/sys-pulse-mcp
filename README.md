@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/latentnull/sys-pulse-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/latentnull/sys-pulse-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/latentnull/sys-pulse-mcp)](https://github.com/latentnull/sys-pulse-mcp/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/sys-pulse-mcp)](https://crates.io/crates/sys-pulse-mcp)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
 A read-only, stdio-based [Model Context Protocol](https://modelcontextprotocol.io/)
@@ -30,7 +31,19 @@ Prebuilt binaries for Windows (x86_64), Linux (x86_64), and macOS (Apple
 silicon) are attached to each [GitHub Release](https://github.com/latentnull/sys-pulse-mcp/releases),
 with a `.sha256` checksum next to every archive. Extract the archive and point
 your MCP client (or `SYS_PULSE_BIN` in `.mcp.json`) at the `sys-pulse-mcp`
-binary inside. Building from source is only needed for development.
+binary inside.
+
+With a Rust toolchain, install from [crates.io](https://crates.io/crates/sys-pulse-mcp)
+instead. `cargo binstall` downloads the matching release binary rather than
+compiling:
+
+```sh
+cargo install sys-pulse-mcp      # build from source
+cargo binstall sys-pulse-mcp     # prebuilt binary via cargo-binstall
+```
+
+Both put `sys-pulse-mcp` on `PATH` under `~/.cargo/bin`. Run
+`sys-pulse-mcp --version` to confirm the install.
 
 ## Requirements
 

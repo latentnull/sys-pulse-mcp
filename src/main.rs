@@ -22,15 +22,20 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .with_ansi(false)
         .try_init()?;
 
-    tracing::info!("Starting sys-pulse-mcp over stdio");
     let options = parse_cli_args(env::args_os().skip(1))
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    if options.show_version {
+        // Printed before the MCP transport starts, so stdout is still free to use.
+        println!("sys-pulse-mcp {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if options.show_help {
         eprintln!(
             "sys-pulse-mcp [--allow-dir <path>]... [--sample-interval-secs <seconds>]\n\
              \n\
              --allow-dir <path>  Allow repositories beneath this directory (repeatable).\n\
              --sample-interval-secs <seconds>  Set telemetry sampling interval, 1-3600 (default 2).\n\
+             -V, --version  Print the version and exit.\n\
              -h, --help  Show this help.\n\
              \n\
              Without --allow-dir, SYS_PULSE_ALLOWED_BASES is used, then the current directory.\n\
@@ -39,6 +44,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         return Ok(());
     }
 
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        "Starting sys-pulse-mcp over stdio"
+    );
     let provider: Arc<dyn TelemetryProvider> =
         Arc::new(SystemTelemetryProvider::new().map_err(std::io::Error::other)?);
     let server = match options.allow_dirs {
@@ -69,6 +78,7 @@ struct CliOptions {
     allow_dirs: Option<Vec<PathBuf>>,
     sample_interval_secs: u64,
     show_help: bool,
+    show_version: bool,
 }
 
 fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, String> {
@@ -85,6 +95,11 @@ fn parse_cli_args(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions
     while let Some(argument) = args.next() {
         if argument == "--help" || argument == "-h" {
             options.show_help = true;
+            continue;
+        }
+
+        if argument == "--version" || argument == "-V" {
+            options.show_version = true;
             continue;
         }
 
@@ -173,8 +188,18 @@ mod tests {
                 ]),
                 sample_interval_secs: 2,
                 show_help: false,
+                show_version: false,
             }
         );
+    }
+
+    #[test]
+    fn cli_parses_version_flags() {
+        for flag in ["--version", "-V"] {
+            let options = parse_cli_args([OsString::from(flag)]).expect("version flag parses");
+            assert!(options.show_version);
+            assert!(!options.show_help);
+        }
     }
 
     #[test]
